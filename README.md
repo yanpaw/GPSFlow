@@ -38,7 +38,7 @@ watch that writes something else, open an issue with a sample file.
 ## Speed accuracy
 
 I've checked the numbers against existing session software and they match.
-However there is no build in Interpolation(yet) 
+
 
 ## Getting it
 
