@@ -11,7 +11,14 @@ else.
 
 ## What it reads
 
-GPX files and Locosys `.sbp` files, which is what my two watches produce.
+| Format | Written by |
+|---|---|
+| `.gpx` | Almost everything |
+| `.fit` | Garmin, COROS, Suunto and other watches |
+| `.sbp`, `.sbn` | Locosys GT-11, GT-31, GW-52, GW-60 |
+| `.ubx` | u-blox based loggers such as ESP-GPS |
+| `.oao` | Motion GPS and ESP-GPS |
+| `.gpy` | ESP-GPS |
 
 Other formats can be added. If you have a
 watch that writes something else, open an issue with a sample file.
@@ -43,7 +50,7 @@ Installers are on the [Releases page](../../releases).
 | macOS | `.dmg` | Unsigned, so the first launch needs right-click → Open |
 | Linux | `.AppImage` or `.deb` | `chmod +x` the AppImage first |
 
-Once installed, `.gpx` and `.sbp` files open in it when double-clicked.
+Once installed, all of these file types open in it when double-clicked.
 
 If you'd rather not install anything, `dist/index.html` is the whole app in
 one file. Open it in a browser and everything works except the file
@@ -77,8 +84,8 @@ Releases page has ready-made installers.
 
 Built by Florian Hallbauer.
 
-The `.sbp` format was decoded with the help of
-[Logiqx's GPS Wizard format notes](https://logiqx.github.io/gps-wizard/formats/sbp.html).
+The binary formats were decoded with the help of
+[Logiqx's GPS Wizard format notes](https://logiqx.github.io/gps-wizard/).
 Maps use [MapLibre GL JS](https://maplibre.org/) with
 [CARTO](https://carto.com/) basemaps and
 [OpenStreetMap](https://www.openstreetmap.org/copyright) data.

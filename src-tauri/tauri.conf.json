@@ -42,7 +42,7 @@
     ],
     "category": "Utility",
     "shortDescription": "GPX speed and track viewer for windsurfing",
-    "longDescription": "GPSFlow reads GPX and SBP tracks from a watch or phone and shows the route coloured by speed, session totals, detected planing runs, ranked results by category, and a scrubbable speed timeline.",
+    "longDescription": "GPSFlow reads GPS tracks from a watch or logger (GPX, SBP, SBN, FIT, UBX, OAO and GPY) and shows the route coloured by speed, session totals, detected planing runs, ranked results by category, and a scrubbable speed timeline.",
     "fileAssociations": [
       {
         "ext": [
@@ -59,6 +59,47 @@
         ],
         "name": "SBP Track",
         "description": "Locosys GPS speed log",
+        "role": "Viewer"
+      },
+      {
+        "ext": [
+          "sbn"
+        ],
+        "name": "SBN Track",
+        "description": "Locosys SiRF binary GPS log",
+        "role": "Viewer"
+      },
+      {
+        "ext": [
+          "fit"
+        ],
+        "name": "FIT Activity",
+        "description": "Garmin FIT activity file",
+        "role": "Viewer",
+        "mimeType": "application/vnd.ant.fit"
+      },
+      {
+        "ext": [
+          "ubx"
+        ],
+        "name": "UBX Track",
+        "description": "u-blox binary GPS log",
+        "role": "Viewer"
+      },
+      {
+        "ext": [
+          "oao"
+        ],
+        "name": "OAO Track",
+        "description": "Motion GPS OnAndOn log",
+        "role": "Viewer"
+      },
+      {
+        "ext": [
+          "gpy"
+        ],
+        "name": "GPY Track",
+        "description": "ESP-GPS compact GPS log",
         "role": "Viewer"
       }
     ]

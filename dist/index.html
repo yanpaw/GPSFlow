@@ -1,11 +1,12 @@
 <!DOCTYPE html>
 <!--
   ============================================================================
-  GPSFLOW - GPX and SBP track viewer for windsurfing sessions
+  GPSFLOW - GPS track viewer for windsurfing sessions
   ============================================================================
 
   WHAT IT IS
-  A single self-contained HTML file. Drop a .gpx track on it and it shows:
+  A single self-contained HTML file. Drop GPS tracks on it (.gpx, .sbp,
+  .sbn, .fit, .ubx, .oao, .gpy) and it shows:
     - the route on a map, coloured by speed
     - session totals (distance, duration, top speed, number of runs)
     - a list of detected "runs" (sustained planing bursts), fastest first
@@ -16,7 +17,7 @@
   DEPENDENCIES
     - MapLibre GL JS 4.7 .. map rendering
     - CARTO vector basemaps (Voyager in light theme, Dark Matter in dark)
-    Everything else - GPX and SBP parsing, speed maths, the timeline chart -
+    Everything else - file parsing, speed maths, the timeline chart -
     is hand-rolled. The timeline in particular is a custom <canvas> renderer
     rather than a charting library; see the TIMELINE section for why.
 
@@ -26,9 +27,10 @@
     A CARTO key is optional today; see styleUrl() to add one.
 
   DATA FLOW (the whole app in one line)
-    file -> parseGPX() -> computeDerived() -> detectWaves() -> render*()
+    file -> parse*() -> computeDerived() -> detectWaves() -> render*()
 
-    parseGPX()       raw XML  -> [{lat, lon, time, ele}]
+    parseGPX()       raw XML  -> [{lat, lon, time, ele, deviceSpeed?}]
+    parseSBP() etc.  raw bytes -> the same shape; see TRACK_FORMATS
     computeDerived() adds per-point speed/distance/elapsed-time, sets hasTime
     detectWaves()    scans for runs above PLANING_THRESHOLD_KMH
     rebuildAll()     redraws stats, run list, map track and timeline
@@ -47,8 +49,8 @@
   PERFORMANCE NOTES (learned the hard way - please read before changing)
     A typical session is 1Hz for 1-2 hours, so 5,000-10,000 points. Two things
     fall over at that size if you're not careful:
-      1. One map layer per GPS sample. drawTrack() merges consecutive samples
-         of similar speed into single polylines instead (~70% fewer layers).
+      1. One map feature per GPS sample. drawTrack() merges consecutive
+         samples of similar speed into single polylines instead.
       2. Charting libraries drawing every point with per-point styling. The
          timeline aggregates min/max per pixel column instead, which is O(px)
          rather than O(points) and renders a full session in ~5ms.
@@ -62,11 +64,23 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>GPSFlow — GPX &amp; SBP track viewer</title>
+<title>GPSFlow — GPS track viewer</title>
 <!-- Assets are loaded from ./vendor so the app works with no internet.
      Run scripts/vendor-assets.sh once to populate that folder. If it is
-     missing, the fallback below pulls Leaflet from a CDN instead, so the
+     missing, the fallback below pulls MapLibre from a CDN instead, so the
      app still runs online in an un-vendored checkout. -->
+<script>
+  // Apply the theme before anything is drawn, so someone on the light theme
+  // doesn't get a dark flash at startup: the saved choice if there is one,
+  // otherwise the operating system's setting. The key is owned by the
+  // "Saved settings" block in the main script.
+  (function(){
+    var theme;
+    try { theme = (JSON.parse(localStorage.getItem("gpsflow.settings")) || {}).theme; } catch (e) {}
+    if (!theme && window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches) theme = "light";
+    if (theme === "light") document.documentElement.setAttribute("data-theme", "light");
+  })();
+</script>
 <link rel="stylesheet" href="vendor/maplibre-gl.css">
 <link rel="stylesheet" href="vendor/fonts.css">
 <script src="vendor/maplibre-gl.js"></script>
@@ -110,7 +124,7 @@
     --coral: #E5533C;
     --btn-hover: #57cdbc;
     --on-accent: #04211D;      /* text sitting on a --seafoam fill */
-    --track-gap: #5b6f73;      /* dashed recording-gap segments */
+    --track-gap: #5b6f73;      /* recording-gap segments */
     --map-backdrop: #08161D;
     /* Timeline canvas: JS reads these rather than hardcoding hex */
     --grid: rgba(234,243,241,0.07);
@@ -186,8 +200,6 @@
     gap: 8px;
     flex-shrink: 0;
   }
-  /* Pushed up against the wordmark, with the icons taking the far right. */
-  .session-meta{ margin-left: 34px; margin-right: auto; }
   /* Square icon button, sized to sit level with the theme toggle. */
   .icon-btn{
     background: transparent;
@@ -204,34 +216,6 @@
   }
   .icon-btn:hover{ background: var(--panel-2); color: var(--text); }
   .icon-btn[aria-expanded="true"]{ background: var(--panel-2); color: var(--text); border-color: var(--seafoam); }
-
-  /* Fixed width and centred content, because the label alternates between
-     "Dark" and "Light" and the glyph between a moon and a sun. Left to size
-     itself, the button would grow and shrink on every click and nudge the
-     buttons beside it. */
-  .theme-toggle{
-    background: transparent;
-    border: 1px solid var(--line-strong);
-    color: var(--text-dim);
-    border-radius: 6px;
-    padding: 6px 11px;
-    font-size: 12.5px;
-    font-family: var(--font-body);
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    white-space: nowrap;
-    min-width: 84px;
-  }
-  /* Same treatment for the glyph itself. */
-  .theme-toggle #themeIcon{
-    display: inline-block;
-    width: 12px;
-    text-align: center;
-  }
-  .theme-toggle:hover{ background: var(--panel-2); color: var(--text); }
 
   .header-row{
     position:relative;
@@ -274,10 +258,13 @@
     color: var(--text-dim);
     font-size: 13.5px;
   }
+  /* Pushed up against the wordmark, with the icons taking the far right. */
   .session-meta{
     display:flex;
     gap: 22px;
     flex-wrap: wrap;
+    margin-left: 34px;
+    margin-right: auto;
   }
   .session-meta .stat{ min-width: 78px; }
   .session-meta .stat .num{
@@ -287,6 +274,7 @@
     letter-spacing: -0.2px;
     font-variant-numeric: tabular-nums;
     line-height:1;
+    color: var(--text);
   }
   .session-meta .stat .lbl{
     display:block;
@@ -294,37 +282,9 @@
     font-size: 11.5px;
     margin-top: 4px;
   }
-  /* All four stats share the plain text colour - no per-stat tinting. */
-  .session-meta .stat .num{ color: var(--text); }
 
-  /* ---------- Display menu ----------
-     The settings that used to occupy a full toolbar row now sit behind an
-     eye icon in the header, which buys the map and the results list the
-     whole height that bar was taking. */
-  .menu-wrap{ position: relative; }
-  .menu-btn[aria-expanded="true"]{ background: var(--panel-2); }
-  .menu-panel{
-    position: absolute;
-    top: calc(100% + 8px);
-    right: 0;
-    z-index: 900;
-    min-width: 240px;
-    padding: 12px;
-    background: var(--panel-2);
-    border: 1px solid var(--line-strong);
-    border-radius: 8px;
-    box-shadow: 0 12px 30px rgba(0,0,0,0.45);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .menu-row{
-    display:flex;
-    align-items:center;
-    justify-content:space-between;
-    gap: 14px;
-  }
-  .menu-row label{ color: var(--text-dim); font-size: 12.5px; }
+  /* ---------- Segmented control ----------
+     A row of mutually exclusive buttons, e.g. the unit picker. */
   .seg{
     display:inline-flex;
     border: 1px solid var(--line-strong);
@@ -335,8 +295,8 @@
     background: transparent;
     color: var(--text-dim);
     border:none;
-    padding: 6px 12px;
-    font-size: 13px;
+    padding: 4px 9px;
+    font-size: 12px;
     font-family: var(--font-body);
     cursor:pointer;
     border-right: 1px solid var(--line-strong);
@@ -344,19 +304,6 @@
   .seg button:last-child{ border-right:none; }
   .seg button.active{ background: var(--ocean); color:#fff; }
   .seg button:hover:not(.active){ background: var(--panel-2); color: var(--text); }
-
-  button.ghost{
-    background: transparent;
-    border: 1px solid var(--line-strong);
-    color: var(--text);
-    padding: 6px 12px;
-    border-radius: 6px;
-    font-size: 13px;
-    cursor:pointer;
-    font-family: var(--font-body);
-  }
-  button.ghost:hover{ background: var(--panel-2); }
-
 
   /* ---------- Empty state ---------- */
   .empty-wrap{
@@ -396,17 +343,6 @@
     font-family: var(--font-body);
   }
   .btn-primary:hover{ background:var(--btn-hover); }
-  .btn-secondary{
-    background: transparent;
-    color: var(--text);
-    border: 1px solid var(--line-strong);
-    padding: 10px 18px;
-    border-radius: 6px;
-    font-size: 14px;
-    cursor:pointer;
-    font-family: var(--font-body);
-  }
-  .btn-secondary:hover{ background: var(--panel-2); }
   .error-msg{
     margin-top: 16px;
     color: var(--coral);
@@ -414,16 +350,171 @@
   }
   #fileInput{ display:none; }
 
+  /* Load errors while tracks are open, floating over the top of the map so
+     nothing underneath is hidden or moved. */
+  .notice{
+    position: fixed;
+    top: 104px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 1000;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    max-width: min(560px, calc(100vw - 32px));
+    padding: 9px 10px 9px 14px;
+    background: var(--panel-2);
+    border: 1px solid var(--coral);
+    border-radius: 8px;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.4);
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .notice-close{
+    flex-shrink: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 17px;
+    line-height: 1;
+    padding: 0 2px;
+    cursor: pointer;
+  }
+  .notice-close:hover{ color: var(--coral); }
+
+  /* ---------- Session switcher ----------
+     Lives under the wordmark, where the filename already was. With one track
+     loaded it is just that name; with several it becomes a dropdown. */
+  .session-wrap{ position: relative; }
+  .session-btn{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 4px 0 0;
+    padding: 2px 6px 2px 0;
+    background: transparent;
+    border: none;
+    border-radius: 5px;
+    color: var(--text-dim);
+    font-family: var(--font-body);
+    font-size: 13.5px;
+    text-align: left;
+    cursor: default;
+    max-width: 340px;
+  }
+  .session-btn #tagline{
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* Only interactive once a track is open. */
+  .session-btn.switchable{ cursor: pointer; padding-left: 6px; }
+  .session-btn.switchable:hover{ background: var(--panel-2); color: var(--text); }
+  .session-btn .caret{ font-size: 10px; flex-shrink: 0; }
+
+  .session-menu{
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    z-index: 900;
+    min-width: 280px;
+    max-width: 420px;
+    padding: 5px;
+    background: var(--panel-2);
+    border: 1px solid var(--line-strong);
+    border-radius: 8px;
+    box-shadow: 0 12px 30px rgba(0,0,0,0.45);
+    max-height: 320px;
+    overflow-y: auto;
+  }
+  .session-row{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 6px 6px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 13px;
+    color: var(--text-dim);
+  }
+  .session-row:hover{ background: var(--panel); color: var(--text); }
+  .session-row.active{ color: var(--text); box-shadow: inset 2px 0 0 var(--seafoam); }
+  .session-row .sr-name{
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* How many stretches this session is contributing to the map. */
+  .session-row .sr-pins{
+    background: var(--coral);
+    color: #fff;
+    border-radius: 9px;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    flex-shrink: 0;
+  }
+  .session-row .sr-close{
+    border: none;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 15px;
+    line-height: 1;
+    padding: 0 3px;
+    cursor: pointer;
+    flex-shrink: 0;
+    opacity: 0.6;
+  }
+  .session-row .sr-close:hover{ color: var(--coral); opacity: 1; }
+  .session-row.session-add{
+    margin-top: 4px;
+    padding-top: 7px;
+    border-top: 1px solid var(--line);
+    border-radius: 0 0 6px 6px;
+    color: var(--seafoam);
+  }
+
   /* ---------- Main dashboard ----------
      .dash is the flexible middle row (map + sidebar); the timeline below it
      is fixed height. min-height:0 is required or the flex children refuse to
      shrink and push the timeline off-screen. */
   .dash{ flex:1; display:flex; min-height:0; }
   .map-col{ flex: 1 1 62%; position: relative; min-width: 0; }
+
+  /* Tells you which buoy is next while placing. */
+  .gate-hint{
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    z-index: 3;
+    max-width: 250px;
+    padding: 7px 11px;
+    background: var(--panel-2);
+    border: 1px solid var(--seafoam);
+    border-radius: 6px;
+    color: var(--text);
+    font-size: 12px;
+    line-height: 1.45;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.35);
+  }
+  .gate-hint b{ color: var(--seafoam); }
   #map{ position:absolute; inset:0; background: var(--map-backdrop); }
   /* Attribution must stay visible (CARTO/OpenStreetMap terms), but it can
      be quiet about it. */
   .maplibregl-ctrl-attrib{ font-size: 10px; }
+  /* Our own map buttons (light/dark map, gates). MapLibre sizes and styles
+     the buttons; this centres the icons and adds an "on" state. The extra
+     class in each selector outranks MapLibre's own button rules, whichever
+     stylesheet loads last. */
+  .maplibregl-ctrl.maplibregl-ctrl-group button.map-ctrl-btn{
+    display:flex; align-items:center; justify-content:center; color:#333;
+  }
+  .maplibregl-ctrl.maplibregl-ctrl-group button.map-ctrl-btn.active{
+    background-color: #3FBFAD; color: #04211D;
+  }
+  .maplibregl-ctrl.maplibregl-ctrl-group button.map-ctrl-btn.is-hidden{ display:none; }
 
   /* Credit riding alongside the wordmark. Small and dim enough to read as a
      mark rather than as part of the title. Baseline-aligned to the cap
@@ -441,20 +532,19 @@
   }
   .maplibregl-ctrl-attrib-inner{ opacity: 0.85; }
 
+  /* ---------- Results sidebar ----------
+     One compact card: a strip of category tabs, each showing that
+     category's best, and the ranked results for the selected one as a
+     dense table. Fixed width so the map gets everything else. */
   .side-col{
-    flex: 1 1 38%;
-    max-width: 380px;
+    flex: 0 0 300px;
     border-left: 1px solid var(--line);
     background: var(--bg);
     display:flex;
     flex-direction:column;
     min-height:0;
-    gap: 10px;
-    padding: 10px;
+    padding: 8px;
   }
-  /* Two visually distinct boxes: the category picker, and the results for
-     whichever category is picked. They do different jobs, so they read as
-     separate cards rather than one continuous list. */
   .side-box{
     background: var(--panel);
     border: 1px solid var(--line);
@@ -462,84 +552,68 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    /* Sit at natural height and never give ground. Without this the category
-       box shrinks as the results list grows, squashing its six rows. */
-    flex: 0 0 auto;
-  }
-  /* The results box is the one that absorbs the leftover space, and its list
-     scrolls inside it. min-height:0 is what lets a flex child actually be
-     shorter than its content instead of forcing the column taller. */
-  .side-box.results-box{
     flex: 1 1 auto;
+    /* Lets the card be shorter than its content so the list scrolls inside
+       it instead of pushing the column taller. */
     min-height: 0;
   }
-  .side-col h3{
-    font-family: var(--font-display);
-    font-weight:600;
-    font-size: 14px;
-    letter-spacing: 0.02em;
-    margin: 0;
-    padding: 16px 18px 10px;
-    color: var(--text);
-    border-bottom: 1px solid var(--line);
-  }
-  /* Category picker. Laid out as a grid of chips rather than list rows: the
-     job here is choosing, and chips read as controls where flat rows read as
-     information. */
-  .best-panel{
+
+  /* Category tabs: short label over the best value, all in one row. */
+  .cat-tabs{
     flex-shrink:0;
     display:grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 6px;
-    padding: 10px 12px 12px;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    border-bottom: 1px solid var(--line);
   }
-  .best-chip{
+  .cat-tab{
     display:flex;
     flex-direction:column;
-    gap: 3px;
-    padding: 8px 10px;
-    background: var(--panel-2);
-    border: 1px solid var(--line-strong);
-    border-radius: 7px;
-    cursor: pointer;
-    transition: border-color .12s ease, transform .12s ease, background .12s ease;
-  }
-  .best-chip:hover{
-    border-color: var(--seafoam);
-    transform: translateY(-1px);
-  }
-  .best-chip:active{ transform: translateY(0); }
-  .best-chip.active{
-    border-color: var(--seafoam);
-    background: var(--panel-2);
-    box-shadow: inset 0 0 0 1px var(--seafoam);
-  }
-  .best-chip .cat{
-    font-size: 10px;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
+    align-items:center;
+    gap: 1px;
+    padding: 7px 2px 6px;
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
     color: var(--text-dim);
+    font-family: var(--font-body);
+    cursor: pointer;
+    min-width: 0;
   }
-  .best-chip.active .cat{ color: var(--seafoam); }
-  .best-chip .val{
-    font-size: 14px;
+  .cat-tab:hover{ background: var(--panel-2); color: var(--text); }
+  .cat-tab.active{ border-bottom-color: var(--seafoam); color: var(--text); }
+  .cat-tab .cat{
+    font-size: 9.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+  }
+  .cat-tab.active .cat{ color: var(--seafoam); }
+  .cat-tab .val{
+    font-size: 12.5px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     color: var(--text);
-    line-height:1.1;
+    line-height: 1.2;
   }
-  .best-chip .val small{ font-weight:400; color: var(--text-dim); font-size: 10.5px; margin-left:2px; }
-  .best-empty{ padding: 12px 18px; font-size:12px; color: var(--text-dim); grid-column: 1 / -1; }
+  .best-empty{ padding: 10px 12px; font-size:12px; color: var(--text-dim); }
 
-  /* A hint under the heading, since the chips are the main control here. */
-  .side-box h3 .sub-hint{
-    display:block;
-    font-family: var(--font-body);
+  .results-head{
+    flex-shrink:0;
+    display:flex;
+    align-items:baseline;
+    gap: 8px;
+    padding: 8px 12px 5px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .results-head .results-hint{
+    margin-left:auto;
+    font-size: 10.5px;
     font-weight: 400;
-    font-size: 11px;
     color: var(--text-dim);
-    letter-spacing: 0;
-    margin-top: 2px;
+    white-space: nowrap;
   }
 
   .wave-list{
@@ -553,15 +627,18 @@
   .wave-list::-webkit-scrollbar-track{ background: transparent; }
   .wave-list::-webkit-scrollbar-thumb{ background: var(--line-strong); border-radius: 4px; }
   .wave-list::-webkit-scrollbar-thumb:hover{ background: var(--ocean); }
+
+  /* One result per row: rank, speed, clock time, duration. */
   .wave-item{
     position: relative;
-    display:flex;
+    display:grid;
+    grid-template-columns: 22px 1fr auto 46px;
     align-items:center;
-    gap: 11px;
-    padding: 10px 16px;
-    border-bottom: 1px solid var(--line);
+    gap: 8px;
+    padding: 5px 12px;
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
     cursor:pointer;
-    overflow: hidden;
   }
   /* Speed bar behind each row, scaled against the best result in the list.
      Width is set from JS (element.style), not a markup style attribute,
@@ -569,43 +646,55 @@
   .wave-item::before{
     content:"";
     position:absolute;
-    left:0; top:0; bottom:0;
+    left:0; top:1px; bottom:1px;
     width: var(--bar, 0%);
-    background: linear-gradient(90deg, rgba(229,83,60,0.22), rgba(229,83,60,0.02));
+    background: linear-gradient(90deg, rgba(229,83,60,0.16), rgba(229,83,60,0.01));
     pointer-events:none;
   }
   .wave-item > *{ position: relative; }
   .wave-item:hover{ background: var(--panel-2); }
   .wave-item.pulse{ background: var(--panel-2); box-shadow: inset 3px 0 0 var(--coral); }
-  .wave-item:hover .wave-go{ opacity: 1; transform: translateX(0); }
-  .wave-rank{
-    font-family: var(--font-body);
-    font-weight: 700;
-    font-size: 11px;
-    font-variant-numeric: tabular-nums;
-    color: var(--text-dim);
-    width: 20px; height: 20px;
+  .wave-rank{ font-size: 11px; font-weight: 700; color: var(--text-dim); text-align: right; }
+  .wave-item.pulse .wave-rank{ color: var(--coral); }
+  .wave-speed{ font-weight: 600; color: var(--coral); }
+  .wave-time{ color: var(--text-dim); }
+  .wave-dur{ color: var(--text-dim); text-align: right; }
+  .no-waves{ padding: 12px; color: var(--text-dim); font-size: 12.5px; line-height:1.5; }
+
+  /* Settings that change how every number above is shown, pinned to the
+     bottom of the card. */
+  .side-settings{
     flex-shrink:0;
-    display:flex; align-items:center; justify-content:center;
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-top: 1px solid var(--line);
+  }
+  .toggle-btn{
+    display:inline-flex;
+    align-items:center;
+    gap: 6px;
+    padding: 4px 9px;
+    background: transparent;
     border: 1px solid var(--line-strong);
-    border-radius: 50%;
-  }
-  .wave-item.pulse .wave-rank{ border-color: var(--coral); color: var(--coral); }
-  /* A chevron that slides in on hover, so rows read as navigable. */
-  .wave-go{
-    margin-left:auto;
+    border-radius: 6px;
     color: var(--text-dim);
-    font-size: 14px;
-    opacity: 0;
-    transform: translateX(-4px);
-    transition: opacity .12s ease, transform .12s ease;
-    flex-shrink:0;
+    font-family: var(--font-body);
+    font-size: 12px;
+    cursor: pointer;
   }
-  .wave-info{ flex:1; min-width:0; }
-  .wave-info .top{ font-size: 13.5px; }
-  .wave-info .top b{ font-variant-numeric: tabular-nums; color: var(--coral); }
-  .wave-info .sub{ font-size: 11.5px; color: var(--text-dim); margin-top:2px; }
-  .no-waves{ padding: 18px; color: var(--text-dim); font-size: 13px; line-height:1.6; }
+  .toggle-btn:hover{ background: var(--panel-2); color: var(--text); }
+  /* A small switch-style dot: filled when on. */
+  .toggle-btn::before{
+    content:"";
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    border: 1.5px solid currentColor;
+  }
+  .toggle-btn[aria-pressed="true"]{ color: var(--text); border-color: var(--ocean); }
+  .toggle-btn[aria-pressed="true"]::before{ background: var(--seafoam); border-color: var(--seafoam); }
 
   /* ---------- Timeline ----------
      Fixed-height bottom strip. The canvas is absolutely positioned inside
@@ -691,17 +780,14 @@
   }
 
   @media (max-width: 860px){
+    /* Sidebar moves below the map, so the map now runs to the window edge. */
     .dash{ flex-direction: column; }
     .map-col{ height: 42vh; flex: none; }
-    .side-col{ max-width:none; border-left:none; border-top:1px solid var(--line); }
+    .side-col{ flex: 1 1 auto; border-left:none; border-top:1px solid var(--line); }
     .session-meta{ gap:16px; }
     .timeline{ height: 150px; }
     .tl-hint{ display:none; }
   }
-
-  /* Run pins and endpoint dots are drawn by MapLibre as circle layers now,
-     so they move with the map instead of being repositioned per frame by
-     JavaScript. Their sizes and colours live in ensureMapLayers(). */
 
   /* ---------- Utilities ----------
      These MUST stay at the end of the stylesheet. .is-hidden competes with
@@ -714,8 +800,6 @@
      a nonce (which Tauri adds in production builds) makes browsers ignore
      'unsafe-inline', silently dropping style attributes in the markup. */
   .is-hidden{ display:none; }
-  .push-right{ margin-left:auto; }
-  .full-width-btn{ width:100%; margin-top:6px; }
 </style>
 </head>
 <body>
@@ -724,14 +808,21 @@
   <header>
     <div class="header-row">
       <div class="brand">
-        <img class="brand-mark" alt="" src="data:image/png;base64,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">
+        <img class="brand-mark" alt="" src="data:image/png;base64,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">
         <div class="brand-text">
           <h1>GPSFlow<span class="copyright">&copy; Florian Hallbauer</span></h1>
-          <p id="tagline">Your GPS Tracker</p>
+          <div class="session-wrap">
+            <button class="session-btn" id="sessionBtn" type="button"
+                    aria-expanded="false" aria-haspopup="true">
+              <span id="tagline">Your GPS Tracker</span>
+              <span class="caret is-hidden" id="sessionCaret">&#9662;</span>
+            </button>
+            <div class="session-menu is-hidden" id="sessionMenu"></div>
+          </div>
         </div>
       </div>
-      <!-- Stats sit next to the wordmark; only the two icon controls are
-           pushed to the far right. -->
+      <!-- Stats sit next to the wordmark; only the theme button is pushed to
+           the far right. -->
       <div class="session-meta is-hidden" id="sessionMeta">
         <div class="stat"><span class="num" id="mDist">–</span><span class="lbl">distance</span></div>
         <div class="stat"><span class="num" id="mDuration">–</span><span class="lbl">duration</span></div>
@@ -739,79 +830,49 @@
         <div class="stat"><span class="num" id="mWaves">–</span><span class="lbl">runs</span></div>
       </div>
       <div class="header-right">
-        <!-- Loading a track is an action, not a display setting, so it gets
-             its own control rather than hiding inside the menu. -->
-        <button class="icon-btn" id="newFileBtn" type="button" title="Load a different track">
-          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-            <path d="M12 16V4M12 4 7.5 8.5M12 4l4.5 4.5"
-                  fill="none" stroke="currentColor" stroke-width="1.8"
-                  stroke-linecap="round" stroke-linejoin="round"/>
-            <path d="M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15"
-                  fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-          </svg>
-        </button>
-        <div class="menu-wrap">
-          <button class="icon-btn" id="displayBtn" type="button"
-                  title="Display settings" aria-expanded="false" aria-haspopup="true">
-            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-              <path d="M1.5 12S5 5.5 12 5.5 22.5 12 22.5 12 19 18.5 12 18.5 1.5 12 1.5 12Z"
-                    fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
-              <circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/>
-            </svg>
-          </button>
-          <div class="menu-panel is-hidden" id="displayMenu">
-            <div class="menu-row">
-              <label>Units</label>
-              <div class="seg" id="unitSeg">
-                <button data-unit="knots" class="active">kn</button>
-                <button data-unit="kmh">km/h</button>
-                <button data-unit="mph">mph</button>
-              </div>
-            </div>
-            <div class="menu-row">
-              <label>Map</label>
-              <div class="seg" id="basemapSeg">
-                <button data-basemap="light" class="active">Light</button>
-                <button data-basemap="dark">Dark</button>
-              </div>
-            </div>
-          </div>
-        </div>
-        <button class="theme-toggle" id="themeToggle" type="button"
-                title="Switch between light and dark" aria-pressed="false">
-          <span id="themeIcon">☾</span><span id="themeLabel">Dark</span>
-        </button>
+        <button class="icon-btn" id="themeToggle" type="button"></button>
       </div>
     </div>
+
   </header>
 
   <div class="empty-wrap" id="emptyWrap">
     <div class="dropzone" id="dropzone">
-      <h2>Drop a GPX or SBP track here</h2>
+      <h2>Drop GPS tracks here</h2>
+      <p>Supported types: .gpx, .sbp, .sbn, .fit, .ubx, .oao, .gpy</p>
       <div class="actions">
-        <button class="btn-primary" id="chooseFileBtn">Choose a file</button>
+        <button class="btn-primary" id="chooseFileBtn">Choose files</button>
       </div>
-      <input type="file" id="fileInput" accept=".gpx,.sbp,application/gpx+xml,text/xml,application/xml">
+      <input type="file" id="fileInput" multiple accept=".gpx,.sbp,.sbn,.fit,.ubx,.oao,.gpy,application/gpx+xml,text/xml,application/xml">
       <div class="error-msg is-hidden" id="errorMsg"></div>
     </div>
   </div>
 
   <!-- Dashboard: map on the left, run leaderboard on the right.
-       Hidden until a file loads; loadPoints() flips it to display:flex. -->
+       Hidden until a file loads; activateSession() flips it to display:flex. -->
   <div class="dash is-hidden" id="dash">
-    <div class="map-col"><div id="map"></div></div>
+    <div class="map-col">
+      <div id="map"></div>
+      <div class="gate-hint is-hidden" id="gateHint"></div>
+    </div>
     <div class="side-col">
-      <!-- Box 1: pick a category. Each row shows that category's best result,
-           and selecting one drives the result list below. -->
+      <!-- Pick a category along the top; its ranked results fill the rest. -->
       <section class="side-box">
-        <h3>Category<span class="sub-hint">pick one to rank the session</span></h3>
-        <div class="best-panel" id="bestPanel"></div>
-      </section>
-
-      <!-- Box 2: the ranked results for whichever category is selected. -->
-      <section class="side-box results-box">
-        <h3 id="resultsTitle">Results</h3>
+        <div class="cat-tabs" id="bestPanel"></div>
+        <div class="results-head">
+          <span id="resultsTitle">Results</span>
+          <span class="results-hint">ctrl+click to compare</span>
+        </div>
         <div class="wave-list" id="waveList"></div>
+        <div class="side-settings">
+          <div class="seg" id="unitSeg" title="Speed and distance units">
+            <button data-unit="knots" class="active">kn</button>
+            <button data-unit="kmh">km/h</button>
+            <button data-unit="mph">mph</button>
+          </div>
+          <button class="toggle-btn" id="interpBtn" type="button" aria-pressed="true"
+                  title="Trim results to the exact distance, time or gate line instead of the nearest GPS fix">Interpolate</button>
+        </div>
       </section>
     </div>
   </div>
@@ -833,7 +894,7 @@
         <button id="tlZoomOut" title="Zoom out (−)">&minus;</button>
         <button id="tlZoomIn" title="Zoom in (+)">+</button>
       </span>
-      <span class="tl-hint">← → move &middot; shift = faster &middot; +/− zoom &middot; ctrl+drag = select &middot; ctrl+click results to compare &middot; esc clears</span>
+      <span class="tl-hint">← → move &middot; shift = faster &middot; +/− zoom &middot; ctrl+drag = select &middot; ctrl+click to pin &amp; compare &middot; esc clears</span>
     </div>
     <div class="tl-canvas-wrap">
       <canvas id="timelineCanvas"></canvas>
@@ -842,23 +903,32 @@
 
 </div>
 
+<!-- Errors that happen while tracks are open; see showNotice(). -->
+<div class="notice is-hidden" id="notice" role="alert">
+  <span id="noticeText"></span>
+  <button class="notice-close" id="noticeClose" type="button" title="Dismiss">&times;</button>
+</div>
+
 <script>
 (function(){
   "use strict";
 
   // ============================================================
   // STATE
-  // Module-level singletons. There is only ever one session loaded,
-  // so this is deliberately flat rather than an app object.
+  // Module-level singletons. Several sessions can be loaded, but the
+  // globals below always mirror the active one (see activateSession), so
+  // most of the app only ever deals with a single track.
   // ============================================================
 
-  /** Every track point, in file order. Enriched by computeDerived().
+  /** The active session's track points, in file order. Enriched by
+   *  computeDerived().
    *  @type {Array<{lat:number, lon:number, ele:?number, time:?Date,
    *                speed:number,   // m/s over the segment ENDING at this point
    *                dist:number,    // metres from previous point
    *                dt:number,      // seconds from previous point
    *                t:number,       // elapsed seconds since points[0]
-   *                validSeg:boolean}>} */
+   *                isGap:boolean,  // segment spans a recording break
+                validSeg:boolean}>} */
   let points = [];
 
   /** Detected runs, sorted fastest-first (NOT chronological - index 0 is the
@@ -869,7 +939,7 @@
    *                startT:number, endT:number}>} */
   let waves = [];
 
-  /** False when the GPX has no <time> elements. Everything speed-related is
+  /** False when the track has no timestamps. Everything speed-related is
    *  then meaningless, so the timeline hides and the map shows route only. */
   let hasTime = true;
 
@@ -881,18 +951,22 @@
    *  reliably enough that the dial wasn't earning its screen space. */
   const PLANING_THRESHOLD_KMH = 18;
 
-  // MapLibre handles. The track lives in a single GeoJSON source ("track");
-  // run pins, endpoints and the cursor dot are HTML markers.
+  /** The MapLibre map. Everything drawn on it lives in GeoJSON sources and
+   *  layers; see ensureMapLayers(). */
   let map;
 
-  /** The chosen time window, in elapsed seconds, or null for none.
-   *  Set by clicking a run (which selects that run's extent) or by
-   *  ctrl-dragging across the timeline. Drives the map highlight, the
-   *  timeline shading and the summary chip. */
-  let selections = [];    // [{startT, endT}, ...] - several can be picked at once
+  /** Every loaded session. The globals above (points, hasTime,
+   *  deviceSpeedInUse) always mirror whichever one is active.
+   *  @type {Array<{name:string, points:Array, hasTime:boolean,
+   *                deviceSpeedInUse:boolean}>} */
+  let sessions = [];
+  let activeSession = 0;
 
-  /** Best result per category, as returned by computeBests(). */
-  let bests = [];
+  /** Selected stretches. Each remembers which session it came from, so a run
+   *  pinned in one session stays on the map while you look at another - which
+   *  is the whole point of loading several at once.
+   *  @type {Array<{s:number, startT:number, endT:number}>} */
+  let selections = [];
 
   /** Which category the results box is currently listing. */
   let selectedCategory = "peak";
@@ -919,6 +993,12 @@
    *  rather than the true max so one GPS glitch doesn't wash out the palette. */
   let maxSpeedRef = 1;
 
+  /** Trim category windows and gate crossings to the exact distance, time or
+   *  line rather than to the nearest GPS sample. On by default because it is
+   *  the more accurate reading; the toggle exists to compare against tools
+   *  that do it the other way. */
+  let interpolate = true;
+
   /** True when the loaded file supplies its own speed measurements, so the
    *  app is using those rather than differencing positions. Set by
    *  computeDerived and read by the distance categories. */
@@ -928,8 +1008,6 @@
    *  Refitting only when this changes means redraws that don't alter what is
    *  shown - theme toggle, unit switch - leave your pan and zoom alone. */
   let lastFitKey = null;
-
-
 
   const UNIT_FACTOR = { knots: 1.943844, kmh: 3.6, mph: 2.236936 };
   const UNIT_LABEL  = { knots: "kn", kmh: "km/h", mph: "mph" };
@@ -971,7 +1049,7 @@
   }
 
   /** Resolve a CSS custom property to its current value.
-   *  Canvas and Leaflet both need literal colour strings, so anything drawn
+   *  Canvas and MapLibre both need literal colour strings, so anything drawn
    *  outside CSS has to look its colour up this way - that is what lets the
    *  map and timeline follow the light/dark theme. */
   function themeColor(name){
@@ -1020,12 +1098,11 @@
    *
    *  Deliberately tolerant: falls back to <rtept> if there are no <trkpt>,
    *  and drops points with unparseable coordinates rather than throwing.
-   *  Devices vary a lot here - some write <speed> and <course> per point
-   *  (we ignore those and derive speed ourselves, so every file is treated
-   *  identically), some omit <ele>, some omit <time> entirely.
+   *  Devices vary a lot here - some write <speed> per point (used when
+   *  present, see below), some omit <ele>, some omit <time> entirely.
    *
    *  @param {string} xmlText raw file contents
-   *  @returns {Array<{lat,lon,time,ele}>}
+   *  @returns {Array<{lat,lon,time,ele,deviceSpeed}>}
    *  @throws if the XML is malformed or contains no usable points
    */
   function parseGPX(xmlText){
@@ -1111,11 +1188,7 @@
     for (let off = HEADER_BYTES; off + REC <= dv.byteLength; off += REC){
       const lat = dv.getInt32(off + 12, true) / 1e7;
       const lon = dv.getInt32(off + 16, true) / 1e7;
-      // Skip records without a usable fix rather than letting them drag the
-      // track off to null island.
-      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
-      if (lat < -90 || lat > 90 || lon < -180 || lon > 180) continue;
-      if (lat === 0 && lon === 0) continue;
+      if (!isUsableFix(lat, lon)) continue;
 
       const packed = dv.getUint32(off + 4, true);
       const sec   =  packed        & 0x3F;
@@ -1142,33 +1215,448 @@
       });
     }
 
-    if (pts.length < 2) throw new Error("No usable track points found in this .sbp file.");
+    return requirePoints(pts, "sbp");
+  }
+
+  // ------------------------------------------------------------
+  // Shared helpers for the binary formats below. The layouts all follow
+  // Logiqx's GPS Wizard readers: logiqx.github.io/gps-wizard
+  // ------------------------------------------------------------
+
+  /** False for records without a usable fix, so they can't drag the track
+   *  off to null island or off the edge of the world. */
+  function isUsableFix(lat, lon){
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return false;
+    return !(lat === 0 && lon === 0);
+  }
+
+  function requirePoints(pts, ext){
+    if (pts.length < 2) throw new Error(`No usable track points found in this .${ext} file.`);
     return pts;
   }
 
-  /** Annotate points in place with distance  /** Annotate points in place with distance, delta-time, speed and elapsed
-   *  time, and set the module-level `hasTime` flag.
+  /** 8-bit Fletcher checksum, as used by UBX, OAO and GPY: returned as
+   *  (B << 8) | A to match how the files store it little-endian. `a` and `b`
+   *  carry on from bytes already summed, for checksums over a split range. */
+  function fletcher(bytes, from, to, a = 0, b = 0){
+    for (let i = from; i < to; i++){
+      a = (a + bytes[i]) & 0xFF;
+      b = (b + a) & 0xFF;
+    }
+    return (b << 8) | a;
+  }
+
+  /** Parse a Locosys .sbn log (GT-11, GT-31) - the unpacked sibling of .sbp.
    *
-   *  Speed is derived from consecutive positions rather than read from any
-   *  <speed> element, so all devices are handled the same way.
+   *  The file is a stream of standard SiRF binary frames:
+   *
+   *      A0 A2 | length u16 | payload | checksum u16 | B0 B3
+   *
+   *  The first frame is a Locosys header with the device string; the ones
+   *  we want are message ID 41, "Geodetic Navigation Data", 91 bytes of
+   *  standard SiRF plus up to 6 Locosys extras. All fields are BIG-endian,
+   *  unlike .sbp. The length is sometimes written little-endian, which reads
+   *  as a value over 255 and is corrected by shifting it back down.
+   *
+   *  Payload offsets used:
+   *      +11  u16  UTC year          +23  i32  latitude,  1e-7 degrees
+   *      +13  u8   month             +27  i32  longitude, 1e-7 degrees
+   *      +14  u8   day               +35  i32  altitude above MSL, cm
+   *      +15  u8   hour              +40  u16  speed over ground, cm/s
+   *      +16  u8   minute
+   *      +17  u16  UTC milliseconds (whole seconds included)
+   *
+   *  @param {ArrayBuffer} buffer raw file bytes
+   */
+  function parseSBN(buffer){
+    const dv = new DataView(buffer);
+    const bytes = new Uint8Array(buffer);
+    const n = bytes.length;
+    const pts = [];
+
+    let off = 0;
+    while (off + 8 <= n){
+      // Resynchronise on the start token. Some GT-11 files end with a stray
+      // newline, and a damaged frame shouldn't lose the rest of the session.
+      if (bytes[off] !== 0xA0 || bytes[off + 1] !== 0xA2){ off++; continue; }
+
+      let len = dv.getUint16(off + 2, false);
+      if (len > 255) len >>= 8;
+      const body = off + 4, end = body + len;
+      if (end + 4 > n) break;
+      if (bytes[end + 2] !== 0xB0 || bytes[end + 3] !== 0xB3){ off++; continue; }
+
+      if (bytes[body] === 41 && len >= 91){
+        const lat = dv.getInt32(body + 23, false) / 1e7;
+        const lon = dv.getInt32(body + 27, false) / 1e7;
+        const year = dv.getUint16(body + 11, false);
+        const ms = dv.getUint16(body + 17, false);
+        const t = Date.UTC(year, bytes[body + 13] - 1, bytes[body + 14],
+                           bytes[body + 15], bytes[body + 16], 0, ms);
+        if (isUsableFix(lat, lon) && year > 0 && Number.isFinite(t)){
+          pts.push({
+            lat, lon,
+            ele: dv.getInt32(body + 35, false) / 100,
+            time: new Date(t),
+            deviceSpeed: dv.getUint16(body + 40, false) / 100
+          });
+        }
+      }
+      off = end + 4;
+    }
+    return requirePoints(pts, "sbn");
+  }
+
+  /** Parse a u-blox .ubx log (ESP-GPS and other u-blox based loggers).
+   *
+   *  A stream of UBX frames:
+   *
+   *      B5 62 | class u8 | id u8 | length u16 LE | payload | CK_A CK_B
+   *
+   *  Only NAV-PVT (class 0x01, id 0x07, 92+ byte payload) is read; loggers
+   *  interleave other messages, which are skipped. Checksums are verified so
+   *  a corrupt stretch resynchronises on the next real frame rather than
+   *  being misread as data.
+   *
+   *  NAV-PVT offsets (little-endian):
+   *      +4   u16  year     +16  i32  nano (can be negative)
+   *      +6   u8   month    +20  u8   fixType, 0 = no fix
+   *      +7   u8   day      +24  i32  longitude, 1e-7 degrees
+   *      +8   u8   hour     +28  i32  latitude,  1e-7 degrees
+   *      +9   u8   minute   +36  i32  height above MSL, mm
+   *      +10  u8   second   +60  i32  ground speed, mm/s
+   *
+   *  @param {ArrayBuffer} buffer raw file bytes
+   */
+  function parseUBX(buffer){
+    const dv = new DataView(buffer);
+    const bytes = new Uint8Array(buffer);
+    const n = bytes.length;
+    const pts = [];
+
+    let off = 0;
+    while (off + 8 <= n){
+      if (bytes[off] !== 0xB5 || bytes[off + 1] !== 0x62){ off++; continue; }
+      const len = dv.getUint16(off + 4, true);
+      const end = off + 6 + len;
+      if (end + 2 > n) break;
+      if (fletcher(bytes, off + 2, end) !== dv.getUint16(end, true)){ off++; continue; }
+
+      const p = off + 6;
+      if (bytes[off + 2] === 0x01 && bytes[off + 3] === 0x07 && len >= 92 && bytes[p + 20] !== 0){
+        const lat = dv.getInt32(p + 28, true) / 1e7;
+        const lon = dv.getInt32(p + 24, true) / 1e7;
+        const t = Date.UTC(dv.getUint16(p + 4, true), bytes[p + 6] - 1, bytes[p + 7],
+                           bytes[p + 8], bytes[p + 9], bytes[p + 10])
+                + Math.round(dv.getInt32(p + 16, true) / 1e6);
+        if (isUsableFix(lat, lon) && Number.isFinite(t)){
+          pts.push({
+            lat, lon,
+            ele: dv.getInt32(p + 36, true) / 1000,
+            time: new Date(t),
+            deviceSpeed: Math.max(0, dv.getInt32(p + 60, true)) / 1000
+          });
+        }
+      }
+      off = end + 2;
+    }
+    return requirePoints(pts, "ubx");
+  }
+
+  /** Parse an .oao "OnAndOn" log (Motion GPS, ESP-GPS).
+   *
+   *  A stream of frames, each starting with a u16 LE mode that fixes its
+   *  total length, then a u16 LE Fletcher checksum over mode + payload:
+   *
+   *      0x0AD0  512 bytes  header          0x0AD4/5  52 bytes  GNSS fix
+   *      0x0AD1   12 bytes                  0x7D5D     2 bytes  padding
+   *      0x0AD2/3 34 bytes
+   *
+   *  GNSS payload offsets (after mode + checksum, little-endian):
+   *      +0   i32  latitude,  1e-7 degrees    +12  u32  speed, mm/s
+   *      +4   i32  longitude, 1e-7 degrees    +20  u64  UTC time, ms since 1970
+   *      +8   i32  altitude above MSL, mm
+   *
+   *  @param {ArrayBuffer} buffer raw file bytes
+   */
+  function parseOAO(buffer){
+    const FRAME_BYTES = { 0x0AD0: 512, 0x0AD1: 12, 0x0AD2: 34, 0x0AD3: 34, 0x0AD4: 52, 0x0AD5: 52 };
+    const dv = new DataView(buffer);
+    const bytes = new Uint8Array(buffer);
+    const n = bytes.length;
+    const pts = [];
+
+    let off = 0;
+    while (off + 2 <= n){
+      const mode = dv.getUint16(off, true);
+      if (mode === 0x7D5D){ off += 2; continue; }
+      const size = FRAME_BYTES[mode];
+      if (!size){
+        // The frame lengths are implied by the mode, so an unknown one leaves
+        // no way to find the next frame. Keep what was read so far.
+        if (pts.length >= 2) break;
+        throw new Error("This .oao file contains data this app doesn't recognise.");
+      }
+      if (off + size > n) break;
+
+      if (mode === 0x0AD4 || mode === 0x0AD5){
+        // The checksum covers the mode and the payload, skipping itself.
+        const a = (bytes[off] + bytes[off + 1]) & 0xFF;
+        const b = (bytes[off] + a) & 0xFF;
+        const actual = fletcher(bytes, off + 4, off + size, a, b);
+        const expected = dv.getUint16(off + 2, true);
+        const p = off + 4;
+        const lat = dv.getInt32(p, true) / 1e7;
+        const lon = dv.getInt32(p + 4, true) / 1e7;
+        const t = Number(dv.getBigUint64(p + 20, true));
+        if (actual === expected && isUsableFix(lat, lon) && t > 0){
+          pts.push({
+            lat, lon,
+            ele: dv.getInt32(p + 8, true) / 1000,
+            time: new Date(t),
+            deviceSpeed: dv.getUint32(p + 12, true) / 1000
+          });
+        }
+      }
+      off += size;
+    }
+    return requirePoints(pts, "oao");
+  }
+
+  /** Parse a .gpy log - the compact format written by ESP-GPS loggers.
+   *
+   *  Records start with a type byte and a flags byte and end with a u16 LE
+   *  Fletcher checksum over everything before it:
+   *
+   *      0xE0  36 bytes  full fix, the reference for the deltas that follow
+   *      0xD0  20 bytes  compressed fix: small deltas from the last 0xE0
+   *      other           u16 LE total length at +2 (header etc., skipped)
+   *
+   *  0xE0 payload (+2 from record start, little-endian):
+   *      +0 u16 hdop   +2 u64 UTC ms   +10 u32 speed mm/s   +14 u32 speed error
+   *      +18 i32 latitude 1e-7   +22 i32 longitude 1e-7   +26 u32 course
+   *
+   *  0xD0 payload: i16 deltas at +2 time, +4 speed, +8 latitude, +10 longitude.
+   *  Deltas are always relative to the reference record, not to each other.
+   *
+   *  The format carries no altitude.
+   *
+   *  @param {ArrayBuffer} buffer raw file bytes
+   */
+  function parseGPY(buffer){
+    const dv = new DataView(buffer);
+    const bytes = new Uint8Array(buffer);
+    const n = bytes.length;
+    const pts = [];
+    let ref = null;
+
+    const push = (lat, lon, ms, speedMm) => {
+      if (!isUsableFix(lat, lon) || !(ms > 0)) return;
+      pts.push({ lat, lon, ele: null, time: new Date(ms), deviceSpeed: Math.max(0, speedMm) / 1000 });
+    };
+
+    let off = 0;
+    while (off + 4 <= n){
+      const type = bytes[off];
+      const size = type === 0xE0 ? 36
+                 : type === 0xD0 ? 20
+                 : dv.getUint16(off + 2, true);
+      if (size < 6 || off + size > n) break;
+
+      if (fletcher(bytes, off, off + size - 2) === dv.getUint16(off + size - 2, true)){
+        const p = off + 2;
+        if (type === 0xE0){
+          ref = {
+            ms:    Number(dv.getBigUint64(p + 2, true)),
+            speed: dv.getUint32(p + 10, true),
+            lat:   dv.getInt32(p + 18, true),
+            lon:   dv.getInt32(p + 22, true)
+          };
+          push(ref.lat / 1e7, ref.lon / 1e7, ref.ms, ref.speed);
+        } else if (type === 0xD0 && ref){
+          push((ref.lat + dv.getInt16(p + 8, true)) / 1e7,
+               (ref.lon + dv.getInt16(p + 10, true)) / 1e7,
+               ref.ms + dv.getInt16(p + 2, true),
+               ref.speed + dv.getInt16(p + 4, true));
+        }
+      }
+      off += size;
+    }
+    return requirePoints(pts, "gpy");
+  }
+
+  /** Parse a .fit activity (Garmin, COROS, Suunto and others).
+   *
+   *  FIT is self-describing: "definition" messages declare the layout of the
+   *  "data" messages that follow them. The outline:
+   *
+   *    File header  12 or 14 bytes; u32 LE data size at +4, ".FIT" at +8.
+   *                 Several FIT files can be chained in one, each followed
+   *                 by a 2-byte CRC.
+   *    Record header, one byte:
+   *      bit 7 set  compressed timestamp: bits 5-6 local type, bits 0-4 a
+   *                 5-bit rollover offset from the last full timestamp
+   *      bit 6 set  definition message (bit 5 = developer fields follow)
+   *      otherwise  data message; bits 0-3 local type
+   *    Definition   reserved, architecture (0 = LE, 1 = BE), u16 global
+   *                 message number, field count, then (number, size, base
+   *                 type) triples; developer fields add (number, size,
+   *                 index) triples.
+   *
+   *  Only "record" messages (global 20) are kept. Fields used:
+   *      253  u32  timestamp, seconds since 1989-12-31 UTC
+   *        0  i32  latitude,  semicircles
+   *        1  i32  longitude, semicircles
+   *        6  u16  speed, mm/s            73  u32  enhanced speed, mm/s
+   *        2  u16  altitude, (m+500)*5    78  u32  enhanced altitude
+   *  All-ones values mean "invalid" and are ignored.
+   *
+   *  @param {ArrayBuffer} buffer raw file bytes
+   */
+  function parseFIT(buffer){
+    const FIT_EPOCH_MS = Date.UTC(1989, 11, 31);
+    const SEMICIRCLE_DEG = 180 / 2 ** 31;
+    const RECORD = 20;
+    const dv = new DataView(buffer);
+    const n = dv.byteLength;
+    const pts = [];
+
+    let fileOff = 0;
+    while (fileOff + 12 <= n){
+      const headerSize = dv.getUint8(fileOff);
+      const magic = String.fromCharCode(...new Uint8Array(buffer, fileOff + 8, 4));
+      if (headerSize < 12 || magic !== ".FIT"){
+        if (fileOff === 0) throw new Error("This file doesn't look like a valid FIT file.");
+        break;
+      }
+      const end = Math.min(n, fileOff + headerSize + dv.getUint32(fileOff + 4, true));
+      const defs = [];
+      let lastTs = null;
+      let off = fileOff + headerSize;
+
+      while (off < end){
+        const header = dv.getUint8(off++);
+
+        if (header & 0x40 && !(header & 0x80)){
+          // Definition message
+          const little = dv.getUint8(off + 1) === 0;
+          const global = dv.getUint16(off + 2, little);
+          const count = dv.getUint8(off + 4);
+          off += 5;
+          const fields = [];
+          let size = 0;
+          for (let i = 0; i < count; i++, off += 3){
+            fields.push({ num: dv.getUint8(off), size: dv.getUint8(off + 1), at: size });
+            size += dv.getUint8(off + 1);
+          }
+          if (header & 0x20){
+            const devCount = dv.getUint8(off++);
+            for (let i = 0; i < devCount; i++, off += 3) size += dv.getUint8(off + 1);
+          }
+          defs[header & 0x0F] = { little, global, fields, size };
+          continue;
+        }
+
+        // Data message, with either a normal or a compressed-timestamp header
+        const compressed = (header & 0x80) !== 0;
+        const def = defs[compressed ? (header >> 5) & 0x03 : header & 0x0F];
+        if (!def) throw new Error("This FIT file is damaged: data arrived before its definition.");
+        if (off + def.size > end) break;
+
+        let ts = null, lat = null, lon = null, speed = null, ele = null;
+        for (const f of def.fields){
+          const at = off + f.at;
+          if (f.num === 253 && f.size === 4){
+            const v = dv.getUint32(at, def.little);
+            if (v !== 0xFFFFFFFF) ts = v;
+          }
+          if (def.global !== RECORD) continue;
+          if ((f.num === 0 || f.num === 1) && f.size === 4){
+            const v = dv.getInt32(at, def.little);
+            if (v !== 0x7FFFFFFF){ if (f.num === 0) lat = v * SEMICIRCLE_DEG; else lon = v * SEMICIRCLE_DEG; }
+          } else if (f.num === 73 && f.size === 4){
+            const v = dv.getUint32(at, def.little);
+            if (v !== 0xFFFFFFFF) speed = v / 1000;
+          } else if (f.num === 6 && f.size === 2 && speed === null){
+            const v = dv.getUint16(at, def.little);
+            if (v !== 0xFFFF) speed = v / 1000;
+          } else if (f.num === 78 && f.size === 4){
+            const v = dv.getUint32(at, def.little);
+            if (v !== 0xFFFFFFFF) ele = v / 5 - 500;
+          } else if (f.num === 2 && f.size === 2 && ele === null){
+            const v = dv.getUint16(at, def.little);
+            if (v !== 0xFFFF) ele = v / 5 - 500;
+          }
+        }
+        off += def.size;
+
+        if (compressed && lastTs !== null){
+          const offset = header & 0x1F;
+          ts = lastTs + ((offset - (lastTs & 0x1F)) & 0x1F);
+        }
+        if (ts !== null) lastTs = ts;
+
+        if (def.global === RECORD && ts !== null && isUsableFix(lat, lon)){
+          pts.push({
+            lat, lon, ele,
+            time: new Date(FIT_EPOCH_MS + ts * 1000),
+            deviceSpeed: speed === null ? undefined : speed
+          });
+        }
+      }
+      fileOff = end + 2;   // skip the file CRC
+    }
+    return requirePoints(pts, "fit");
+  }
+
+  /** Every supported track format, keyed by file extension. Text formats
+   *  are read as strings, binary ones as an ArrayBuffer. */
+  const TRACK_FORMATS = {
+    gpx: { binary: false, parse: parseGPX },
+    sbp: { binary: true,  parse: parseSBP },
+    sbn: { binary: true,  parse: parseSBN },
+    fit: { binary: true,  parse: parseFIT },
+    ubx: { binary: true,  parse: parseUBX },
+    oao: { binary: true,  parse: parseOAO },
+    gpy: { binary: true,  parse: parseGPY }
+  };
+  const TRACK_EXT_RE = new RegExp(`\\.(${Object.keys(TRACK_FORMATS).join("|")})$`, "i");
+
+  /** ".sbn, .sbp, ..." for messages and the file picker. */
+  function supportedExtensions(){
+    return Object.keys(TRACK_FORMATS).map(ext => "." + ext).join(", ");
+  }
+
+  /** The format key for a file name, or null if it isn't one we read. */
+  function trackFormat(fileName){
+    const m = TRACK_EXT_RE.exec(fileName || "");
+    return m ? m[1].toLowerCase() : null;
+  }
+
+  /** Annotate points in place with distance, delta-time, speed and elapsed
+   *  time, and set the module-level `hasTime` and `deviceSpeedInUse` flags.
+   *
+   *  Speed is the device's own measurement where the file carries one, and
+   *  is otherwise derived from consecutive positions.
    *
    *  The `validSeg` flag marks segments safe to compute speed from. A segment
    *  is invalid when dt <= 0 (duplicate or out-of-order timestamps) or
    *  dt > 30s (a recording gap - the tracker lost signal or was paused).
    *  Dividing a large distance by a large dt across a gap would invent a
    *  plausible-looking but fictional speed, so those segments are excluded
-   *  from stats and drawn as a dashed line on the map instead.
+   *  from stats and drawn as a faint line on the map instead.
    *
-   *  @param {Array} pts from parseGPX()
+   *  @param {Array} pts from any parser in TRACK_FORMATS
    *  @returns {Array} the same array, mutated
    */
   function computeDerived(pts){
     hasTime = pts.every(p => p.time instanceof Date && !isNaN(p.time));
-    // .sbp logs carry the device's own Doppler speed, which beats
-    // differencing positions - see parseSBP for why it matters.
-    const useDeviceSpeed = pts.some(p => typeof p.deviceSpeed === "number");
+    // The binary formats, and some GPX files, carry the device's own Doppler speed,
+    // which beats differencing positions - see parseSBP for why it matters.
     // Remembered so the distance categories can integrate the same source
     // instead of re-deciding from a single sample.
+    const useDeviceSpeed = pts.some(p => typeof p.deviceSpeed === "number");
     deviceSpeedInUse = useDeviceSpeed;
     const t0 = hasTime ? pts[0].time.getTime() : 0;
 
@@ -1182,7 +1670,7 @@
       let dt = 0;
       if (hasTime) dt = (p1.time.getTime() - p0.time.getTime())/1000;
 
-      // A gap is a break in recording: the map draws these dashed rather
+      // A gap is a break in recording: the map draws these faintly rather
       // than pretending you travelled in a straight line at speed.
       const isGap = !(hasTime && dt > 0 && dt <= 30);
 
@@ -1216,12 +1704,12 @@
   // ============================================================
 
   const BEST_CATEGORIES = [
-    { key: "peak", label: "Top speed",     type: "instant" },
-    { key: "s2",   label: "2 sec",         type: "time",     amount: 2    },
-    { key: "m100", label: "100 m",         type: "distance", amount: 100  },
-    { key: "m250", label: "250 m",         type: "distance", amount: 250  },
-    { key: "m500", label: "500 m",         type: "distance", amount: 500  },
-    { key: "nm",   label: "Nautical mile", type: "distance", amount: 1852 },
+    { key: "peak", label: "Top speed",     short: "Top",  type: "instant" },
+    { key: "s2",   label: "2 sec",         short: "2 s",  type: "time",     amount: 2    },
+    { key: "m100", label: "100 m",         short: "100m", type: "distance", amount: 100  },
+    { key: "m250", label: "250 m",         short: "250m", type: "distance", amount: 250  },
+    { key: "m500", label: "500 m",         short: "500m", type: "distance", amount: 500  },
+    { key: "nm",   label: "Nautical mile", short: "NM",   type: "distance", amount: 1852 },
   ];
 
   /** How many ranked results to list for a category. */
@@ -1245,17 +1733,7 @@
   function computeBests(){
     if (!hasTime || points.length < 2) return [];
     const n = points.length;
-    const useSpeed = deviceSpeedInUse;
-
-    const cum = new Float64Array(n);   // cumulative distance
-    const tt  = new Float64Array(n);   // elapsed time
-    tt[0] = points[0].t;
-    for (let i = 1; i < n; i++){
-      const p = points[i];
-      const step = useSpeed ? Math.max(0, p.speed) * p.dt : (p.dist || 0);
-      cum[i] = cum[i-1] + step;
-      tt[i]  = p.t;
-    }
+    const { cum, tt } = cumulativeTrack();
 
     const out = [];
     for (const cat of BEST_CATEGORIES){
@@ -1274,7 +1752,36 @@
       const wins = categoryWindows(cat, cum, tt, 1);
       if (wins.length) out.push(Object.assign({}, cat, wins[0]));
     }
+
+    // Gates only appear once both are placed, and only if the track actually
+    // crosses them - an empty category would just be a dead end.
+    if (gatesComplete()){
+      const runs = gateRuns();
+      if (runs.length){
+        out.push(Object.assign(
+          { key: "gates", label: "Gate runs", short: "Gates", type: "gates" },
+          runs[0]
+        ));
+      }
+    }
     return out;
+  }
+
+  /** Cumulative distance and elapsed time per point, for sliding windows.
+   *  Distance is integrated from device speed where available - see
+   *  computeBests() for why. */
+  function cumulativeTrack(){
+    const n = points.length;
+    const cum = new Float64Array(n);
+    const tt  = new Float64Array(n);
+    tt[0] = points[0].t;
+    for (let i = 1; i < n; i++){
+      const p = points[i];
+      const step = deviceSpeedInUse ? Math.max(0, p.speed) * p.dt : (p.dist || 0);
+      cum[i] = cum[i-1] + step;
+      tt[i]  = p.t;
+    }
+    return { cum, tt };
   }
 
   /** Ranked, non-overlapping windows for one category, best first.
@@ -1297,10 +1804,45 @@
       while (i + 1 <= j && reach(i + 1) >= cat.amount) i++;
       if (i < floor || reach(i) < cat.amount) continue;
 
-      const time = tt[j] - tt[i];
+      let time = tt[j] - tt[i];
+      let dist = cum[j] - cum[i];
+      let startT = points[i].t;
       if (time <= 0) continue;
-      cands.push({ speed: (cum[j] - cum[i]) / time, startIdx: i, endIdx: j,
-                   startT: points[i].t, endT: points[j].t });
+
+      // INTERPOLATION
+      //
+      // A window almost never begins exactly on a sample: asking for 100 m
+      // gives you the first sample at or beyond 100 m, so the window is
+      // always a little long. Interpolating back along the entry segment
+      // trims it to exactly the distance (or exactly the time) asked for.
+      //
+      // Without this every distance category reads slightly low, because
+      // the extra metres come with extra seconds of slower sailing at the
+      // start. The effect is largest on 1 Hz logs, where a sample can be a
+      // full second - 15 metres at speed.
+      if (interpolate && i + 1 <= j){
+        const segDist = cum[i+1] - cum[i];
+        const segTime = tt[i+1] - tt[i];
+        if (segDist > 0 && segTime > 0){
+          if (cat.type === "distance"){
+            const excess = dist - cat.amount;               // metres too many
+            const f = Math.min(1, Math.max(0, excess / segDist));
+            dist = cat.amount;
+            time -= f * segTime;
+            startT = points[i].t + f * segTime;
+          } else {
+            const excess = time - cat.amount;               // seconds too many
+            const f = Math.min(1, Math.max(0, excess / segTime));
+            time = cat.amount;
+            dist -= f * segDist;
+            startT = points[i].t + f * segTime;
+          }
+        }
+      }
+
+      if (time <= 0) continue;
+      cands.push({ speed: dist / time, startIdx: i, endIdx: j,
+                   startT, endT: points[j].t });
     }
 
     cands.sort((a, b) => b.speed - a.speed);
@@ -1318,6 +1860,7 @@
    *  more useful reading of "my fastest moments" than ten adjacent samples
    *  off the same peak. */
   function resultsForCategory(key){
+    if (key === "gates") return gatesComplete() ? gateRuns() : [];
     const cat = BEST_CATEGORIES.find(c => c.key === key);
     if (!cat || !hasTime || points.length < 2) return [];
 
@@ -1328,15 +1871,7 @@
       }));
     }
 
-    const n = points.length;
-    const useSpeed = deviceSpeedInUse;
-    const cum = new Float64Array(n), tt = new Float64Array(n);
-    tt[0] = points[0].t;
-    for (let i = 1; i < n; i++){
-      const p = points[i];
-      cum[i] = cum[i-1] + (useSpeed ? Math.max(0, p.speed) * p.dt : (p.dist || 0));
-      tt[i] = p.t;
-    }
+    const { cum, tt } = cumulativeTrack();
     return categoryWindows(cat, cum, tt, RESULTS_PER_CATEGORY);
   }
 
@@ -1419,7 +1954,7 @@
 
   /** Current theme. Declared here rather than beside the toggle because
    *  other code reads it while the map is being built. */
-  let currentTheme = "dark";
+  let currentTheme = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
 
   /** Create the map. Called once, lazily, on the first successful load. */
   function initMap(){
@@ -1442,6 +1977,8 @@
       fadeDuration: 0
     });
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-left");
+    map.addControl(basemapToggleControl(), "top-left");
+    map.addControl(gatesControl(), "top-left");
     map.touchZoomRotate.disableRotation();
 
     wireSmoothZoom();
@@ -1449,7 +1986,8 @@
     map.on("load", () => {
       mapReady = true;
       if (points.length){
-        try { drawTrack(); updateCursorMarker(); } catch (e){ console.error("First draw failed:", e); }
+        try { drawTrack(); updateCursorMarker(); drawGates(); }
+        catch (e){ console.error("First draw failed:", e); }
       }
     });
 
@@ -1463,6 +2001,7 @@
         try {
           drawTrack();
           updateCursorMarker();
+          drawGates();
           styleSwapPending = false;
         } catch (e){ /* style still settling; retried on the next event */ }
       }
@@ -1535,6 +2074,85 @@
       clearTimeout(idle);
       idle = setTimeout(() => { target = null; }, 260);
     }, { passive: false });
+  }
+
+  // Inline icons, drawn in currentColor so they follow whatever button
+  // they sit in. Sun and moon are shared by the map and app theme buttons,
+  // which both show the mode a click switches TO.
+  const ICON_SUN = `<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"
+    fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+    <circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2
+    M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></svg>`;
+  const ICON_MOON = `<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"
+    fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round">
+    <path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></svg>`;
+  const ICON_FLAG = `<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"
+    fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M6 21V4M6 4l11 3-11 3"/><circle cx="18" cy="19" r="2"/></svg>`;
+  const ICON_CLOSE = `<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"
+    fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+    <path d="M6 6l12 12M18 6 6 18"/></svg>`;
+
+  /** Wrap buttons in a MapLibre control group so they sit with, and look
+   *  like, the zoom buttons. */
+  function mapControl(build){
+    let container;
+    return {
+      onAdd(){
+        container = document.createElement("div");
+        container.className = "maplibregl-ctrl maplibregl-ctrl-group";
+        build(container);
+        return container;
+      },
+      onRemove(){ container.remove(); }
+    };
+  }
+
+  function mapButton(id, icon, title){
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "map-ctrl-btn";
+    if (id) btn.id = id;
+    btn.innerHTML = icon;
+    btn.title = title;
+    btn.setAttribute("aria-label", title);
+    return btn;
+  }
+
+  /** Flips the basemap between light and dark. */
+  function basemapToggleControl(){
+    return mapControl(container => {
+      const btn = mapButton(null, "", "");
+      const sync = () => {
+        const dark = basemapMode === "dark";
+        btn.innerHTML = dark ? ICON_SUN : ICON_MOON;
+        btn.title = dark ? "Light map" : "Dark map";
+        btn.setAttribute("aria-label", btn.title);
+      };
+      btn.addEventListener("click", () => {
+        basemapMode = basemapMode === "dark" ? "light" : "dark";
+        sync();
+        setBasemapStyle();
+        saveSettings();
+      });
+      sync();
+      container.appendChild(btn);
+    });
+  }
+
+  /** Place gates, and remove them again once any buoys are down. */
+  function gatesControl(){
+    return mapControl(container => {
+      const place = mapButton("gatesBtn", ICON_FLAG, "Place gates");
+      const clear = mapButton("gatesClear", ICON_CLOSE, "Remove gates");
+      clear.classList.add("is-hidden");
+      place.addEventListener("click", () => {
+        if (!points.length) return;          // nothing to measure against yet
+        setGateMode(!placingGates);
+      });
+      clear.addEventListener("click", clearGates);
+      container.append(place, clear);
+    });
   }
 
   /** Point the map at a different basemap style, keeping the current view. */
@@ -1615,6 +2233,45 @@
       paint: { "text-color": "#ffffff" }
     });
 
+    // Gates sit above the track but below the cursor.
+    map.addSource("gates",      { type: "geojson", data: empty });
+    map.addSource("gate-buoys", { type: "geojson", data: empty });
+
+    map.addLayer({
+      id: "gate-lines", type: "line", source: "gates",
+      layout: { "line-cap": "round" },
+      paint: {
+        "line-color": themeColor("--sand"),
+        "line-width": 2.5,
+        "line-opacity": 0.9
+      }
+    });
+    map.addLayer({
+      id: "gate-dots", type: "circle", source: "gate-buoys",
+      paint: {
+        "circle-radius": 6,
+        "circle-color": themeColor("--sand"),
+        "circle-stroke-width": 2,
+        "circle-stroke-color": themeColor("--marker-stroke")
+      }
+    });
+    map.addLayer({
+      id: "gate-labels", type: "symbol", source: "gate-buoys",
+      layout: {
+        "text-field": ["get", "label"],
+        "text-font": ["Open Sans Bold"],
+        "text-size": 11,
+        "text-offset": [0, -1.3],
+        "text-allow-overlap": true,
+        "text-ignore-placement": true
+      },
+      paint: {
+        "text-color": themeColor("--text"),
+        "text-halo-color": themeColor("--marker-stroke"),
+        "text-halo-width": 1.4
+      }
+    });
+
     map.addLayer({
       id: "cursor-dot", type: "circle", source: "cursor",
       paint: {
@@ -1634,6 +2291,13 @@
     map.setPaintProperty("run-dots", "circle-stroke-color", themeColor("--marker-stroke"));
     map.setPaintProperty("cursor-dot", "circle-color", themeColor("--coral"));
     map.setPaintProperty("cursor-dot", "circle-stroke-color", themeColor("--text"));
+    if (map.getLayer("gate-lines")){
+      map.setPaintProperty("gate-lines", "line-color", themeColor("--sand"));
+      map.setPaintProperty("gate-dots", "circle-color", themeColor("--sand"));
+      map.setPaintProperty("gate-dots", "circle-stroke-color", themeColor("--marker-stroke"));
+      map.setPaintProperty("gate-labels", "text-color", themeColor("--text"));
+      map.setPaintProperty("gate-labels", "text-halo-color", themeColor("--marker-stroke"));
+    }
   }
 
   /** Build the track, endpoints and run pins as GeoJSON and hand them over.
@@ -1653,19 +2317,34 @@
       return Math.min(BANDS-1, Math.floor(t * BANDS));
     };
 
-    // With a selection, draw ONLY those stretches - the rest is left off the
-    // map rather than dimmed, so what remains keeps its own speed colours.
-    // Several stretches can be selected at once, which is the point: two runs
-    // side by side on the same map is how you compare them.
+    // What gets drawn:
+    //   - every selected stretch, from whichever session it belongs to
+    //   - plus the whole active session, unless it has selections of its own
+    //
+    // So pinning a run in one session and switching to another shows that
+    // pin alongside the new session's full track, which is how you compare
+    // two days on one map.
     const ranges = selectionRanges();
-    const spans = ranges.length ? ranges : [[0, points.length - 1]];
+    const activeHasSelection = ranges.some(r => r.s === activeSession);
+    const spans = activeHasSelection
+      ? ranges
+      : ranges.concat([{ s: activeSession, from: 0, to: points.length - 1 }]);
 
-    const drawn = spans.reduce((n, [f, t]) => n + (t - f), 0);
+    const drawn = spans.reduce((n, sp) => n + (sp.to - sp.from), 0);
     const stride = Math.max(1, Math.ceil(drawn / MAX_MAP_SEGMENTS));
 
     const features = [], endFeatures = [];
     let minLng = Infinity, minLat = Infinity, maxLng = -Infinity, maxLat = -Infinity;
     let currentBand = null, currentPath = [], currentValid = null;
+
+    const note = (lon, lat) => {
+      if (lon < minLng) minLng = lon;
+      if (lon > maxLng) maxLng = lon;
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+    };
+    const lerp = (a, b, f) => [a.lon + (b.lon - a.lon) * f,
+                               a.lat + (b.lat - a.lat) * f];
 
     const flush = () => {
       if (currentPath.length < 2) return;
@@ -1682,58 +2361,91 @@
       });
     };
 
-    spans.forEach(([from, to]) => {
-      // Each stretch starts a fresh line: they are separate pieces of water
-      // and must not be joined by a phantom segment across the gap.
+    spans.forEach(({ s: sIdx, from, to, startT, endT }) => {
+      const pts = (sessions[sIdx] || {}).points;
+      if (!pts) return;
+
+      // Each stretch starts a fresh line: separate pieces of water must not
+      // be joined by a phantom segment, least of all across sessions.
       flush();
       currentPath = []; currentBand = null; currentValid = null;
 
-      for (let i = from; i <= to; i += stride){
-        const p = points[i];
-        const coord = [p.lon, p.lat];          // GeoJSON is lng,lat
-        if (p.lon < minLng) minLng = p.lon;
-        if (p.lon > maxLng) maxLng = p.lon;
-        if (p.lat < minLat) minLat = p.lat;
-        if (p.lat > maxLat) maxLat = p.lat;
+      // Build the vertex list first, with the ends interpolated to the exact
+      // selected times.
+      //
+      // idxAtTime returns the first sample at or AFTER a time, so drawing
+      // plain sample-to-sample would start just inside the stretch and end
+      // just past it - both ends nudged the same way, which on a 1 Hz log is
+      // around 15 m at speed. Working out where the boundary actually falls
+      // puts the drawn line exactly where the numbers say it is, which
+      // matters most for gate runs: the line should meet the gate.
+      const verts = [];
+      const firstIdx = from;
+      let lastIdx = to;
 
-        const valid = !hasTime || !p.isGap;
-        const band = (valid && hasTime) ? bandOf(p.speed) : -1;
+      if (typeof startT === "number" && from > 0 && pts[from].t > startT){
+        const a = pts[from-1], b = pts[from];
+        const span = b.t - a.t;
+        if (span > 0){
+          const f = Math.min(1, Math.max(0, (startT - a.t) / span));
+          verts.push({ c: lerp(a, b, f), speed: b.speed, gap: b.isGap });
+        }
+      }
+
+      let tailVert = null;
+      if (typeof endT === "number" && to > 0 && pts[to].t > endT){
+        const a = pts[to-1], b = pts[to];
+        const span = b.t - a.t;
+        if (span > 0){
+          const f = Math.min(1, Math.max(0, (endT - a.t) / span));
+          tailVert = { c: lerp(a, b, f), speed: b.speed, gap: b.isGap };
+          lastIdx = to - 1;            // the sample after the end is not ours
+        }
+      }
+
+      for (let i = firstIdx; i <= lastIdx; i += stride){
+        verts.push({ c: [pts[i].lon, pts[i].lat], speed: pts[i].speed, gap: pts[i].isGap });
+      }
+      // Make sure the final sample lands even when stride overshoots it.
+      if (lastIdx >= firstIdx && (lastIdx - firstIdx) % stride !== 0){
+        verts.push({ c: [pts[lastIdx].lon, pts[lastIdx].lat],
+                     speed: pts[lastIdx].speed, gap: pts[lastIdx].isGap });
+      }
+      if (tailVert) verts.push(tailVert);
+      if (!verts.length) return;
+
+      verts.forEach(v => {
+        note(v.c[0], v.c[1]);
+        const valid = !hasTime || !v.gap;
+        const band = (valid && hasTime) ? bandOf(v.speed) : -1;
         if (band !== currentBand || valid !== currentValid){
           flush();
-          currentPath = currentPath.length ? [currentPath[currentPath.length-1], coord] : [coord];
+          currentPath = currentPath.length ? [currentPath[currentPath.length-1], v.c] : [v.c];
           currentBand = band;
           currentValid = valid;
         } else {
-          currentPath.push(coord);
+          currentPath.push(v.c);
         }
-      }
-      // Make sure the final point lands even when stride overshoots it.
-      if ((to - from) % stride !== 0){
-        const endPt = points[to];
-        currentPath.push([endPt.lon, endPt.lat]);
-        if (endPt.lon < minLng) minLng = endPt.lon;
-        if (endPt.lon > maxLng) maxLng = endPt.lon;
-        if (endPt.lat < minLat) minLat = endPt.lat;
-        if (endPt.lat > maxLat) maxLat = endPt.lat;
-      }
+      });
       flush();
       currentPath = [];
 
-      // Entry and exit dots for every stretch drawn.
-      const first = points[from], last = points[to];
+      // Entry and exit dots, on the real ends rather than the nearest samples.
+      const head = verts[0].c, tail = verts[verts.length - 1].c;
       endFeatures.push(
         { type:"Feature", properties:{ color: themeColor("--sand") },
-          geometry:{ type:"Point", coordinates:[first.lon, first.lat] } },
+          geometry:{ type:"Point", coordinates: head } },
         { type:"Feature", properties:{ color: themeColor("--text") },
-          geometry:{ type:"Point", coordinates:[last.lon, last.lat] } }
+          geometry:{ type:"Point", coordinates: tail } }
       );
     });
 
     map.getSource("track").setData({ type: "FeatureCollection", features });
     map.getSource("ends").setData({ type: "FeatureCollection", features: endFeatures });
 
-    // ---- run pins, only those inside what is drawn ----
-    const inSpan = (i) => spans.some(([f, t]) => i >= f && i <= t);
+    // ---- run pins, only for the active session and only where drawn ----
+    const activeSpans = spans.filter(sp => sp.s === activeSession);
+    const inSpan = (i) => activeSpans.some(sp => i >= sp.from && i <= sp.to);
     const runFeatures = [];
     waves.forEach((w, idx) => {
       if (!inSpan(w.peakIdx)) return;
@@ -1746,7 +2458,7 @@
     map.getSource("runs").setData({ type:"FeatureCollection", features: runFeatures });
 
     // ---- fit, but only when what is shown has actually changed ----
-    const fitKey = spans.map(r => r.join("-")).join(",");
+    const fitKey = spans.map(sp => `${sp.s}:${sp.from}-${sp.to}`).join(",");
     if (fitKey !== lastFitKey && isFinite(minLng)){
       if (minLng !== maxLng || minLat !== maxLat){
         map.fitBounds([[minLng, minLat], [maxLng, maxLat]],
@@ -1758,8 +2470,8 @@
     }
   }
 
-  /** Draw the category picker. Each row shows that category's best result,
-   *  and selecting one swaps the result list below. */
+  /** Draw the category tabs. Each shows that category's best result, and
+   *  selecting one swaps the result list below. */
   function renderBests(){
     const el = document.getElementById("bestPanel");
     el.innerHTML = "";
@@ -1767,7 +2479,7 @@
       el.innerHTML = `<div class="best-empty">No timestamps in this file, so speeds can't be measured.</div>`;
       return;
     }
-    bests = computeBests();
+    const bests = computeBests();
     if (!bests.length){
       el.innerHTML = `<div class="best-empty">Session too short to measure these categories.</div>`;
       return;
@@ -1778,23 +2490,24 @@
     if (!bests.some(b => b.key === selectedCategory)) selectedCategory = bests[0].key;
 
     bests.forEach(b => {
-      const chip = document.createElement("div");
-      chip.className = "best-chip" + (b.key === selectedCategory ? " active" : "");
-      chip.setAttribute("role", "button");
-      chip.setAttribute("tabindex", "0");
-      chip.innerHTML = `<span class="cat">${b.label}</span>` +
-                       `<span class="val">${toUnit(b.speed).toFixed(2)}<small>${UNIT_LABEL[unit]}</small></span>`;
+      const tab = document.createElement("button");
+      tab.type = "button";
+      tab.className = "cat-tab" + (b.key === selectedCategory ? " active" : "");
+      tab.title = `Best ${b.label}: ${toUnit(b.speed).toFixed(2)} ${UNIT_LABEL[unit]}`;
+      tab.innerHTML = `<span class="cat">${b.short}</span>` +
+                      `<span class="val">${toUnit(b.speed).toFixed(1)}</span>`;
       const pick = () => {
         selectedCategory = b.key;
-        clearSelection();
+        // Pins survive a category change. The rows below will not line up
+        // with them any more - a pinned 2-second burst is not one of the
+        // 250 m entries - but the stretch of water is still worth keeping on
+        // the map, which is the whole reason for pinning it. Rows that do
+        // happen to match are re-highlighted by renderWaveList.
         renderBests();
         renderWaveList();
       };
-      chip.addEventListener("click", pick);
-      chip.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " "){ e.preventDefault(); pick(); }
-      });
-      el.appendChild(chip);
+      tab.addEventListener("click", pick);
+      el.appendChild(tab);
     });
   }
 
@@ -1813,9 +2526,12 @@
 
     const cat = BEST_CATEGORIES.find(c => c.key === selectedCategory);
     const rows = resultsForCategory(selectedCategory);
-    title.textContent = cat
-      ? (cat.type === "instant" ? "Fastest runs" : "Best " + cat.label + " stretches")
+    const heading =
+      selectedCategory === "gates" ? "Gate runs"
+      : cat ? (cat.type === "instant" ? "Fastest runs" : "Best " + cat.label)
       : "Results";
+    // The unit lives in the heading so each row only needs the number.
+    title.textContent = `${heading} (${UNIT_LABEL[unit]})`;
 
     if (!rows.length){
       el.innerHTML = `<div class="no-waves">Nothing to show for this category in this session.</div>`;
@@ -1829,13 +2545,11 @@
       const div = document.createElement("div");
       div.className = "wave-item";
       const secs = (r.endT - r.startT);
-      div.innerHTML = `
-        <div class="wave-rank">${idx+1}</div>
-        <div class="wave-info">
-          <div class="top"><b>${toUnit(r.speed).toFixed(2)} ${UNIT_LABEL[unit]}</b></div>
-          <div class="sub">at ${fmtWall(r.startT, true)}${secs > 0 ? " &middot; " + secs.toFixed(1) + "s" : ""}</div>
-        </div>
-        <div class="wave-go">&rsaquo;</div>`;
+      div.innerHTML =
+        `<span class="wave-rank">${idx+1}</span>` +
+        `<span class="wave-speed">${toUnit(r.speed).toFixed(2)}</span>` +
+        `<span class="wave-time">${fmtWall(r.startT, true)}</span>` +
+        `<span class="wave-dur">${secs > 0 ? secs.toFixed(1) + "s" : ""}</span>`;
 
       // Bar length is relative to the best result in this list, so the shape
       // of the session is visible at a glance. Scaled from 35% so slower
@@ -1852,7 +2566,6 @@
     markSelectedRows();
   }
 
-  /** Select a row from the results box: highlight the stretch it came from. */
   /** Select a row from the results box.
    *
    *  A plain click replaces the selection; ctrl, cmd or shift adds the row
@@ -1870,6 +2583,205 @@
   }
 
   // ============================================================
+  // GATES
+  // Two lines on the water, each defined by a pair of buoys: A1-A2 and
+  // B1-B2. Every time the track crosses one and then the other, that is a
+  // timed run between them - which is what a slalom or speed course is.
+  // ============================================================
+
+  /** Buoy positions as [lng, lat], in placement order A1, A2, B1, B2. */
+  let gateBuoys = [];
+  const GATE_LABELS = ["A1", "A2", "B1", "B2"];
+
+  /** True while waiting for map clicks to place buoys. */
+  let placingGates = false;
+
+  function gatesComplete(){ return gateBuoys.length === 4; }
+
+  /** Do segments p1-p2 and p3-p4 cross?
+   *
+   *  Standard orientation test. Degrees are treated as a flat plane, which
+   *  is fine over the few hundred metres a gate spans - the error from
+   *  ignoring the Earth's curvature is far below GPS noise at this scale. */
+  function segmentsCross(p1, p2, p3, p4){
+    const o = (a, b, c) => Math.sign((b[1]-a[1])*(c[0]-b[0]) - (b[0]-a[0])*(c[1]-b[1]));
+    const o1 = o(p1, p2, p3), o2 = o(p1, p2, p4),
+          o3 = o(p3, p4, p1), o4 = o(p3, p4, p2);
+    return o1 !== o2 && o3 !== o4;
+  }
+
+  /** How far along p1-p2 the crossing with p3-p4 happens, 0 to 1, or null.
+   *
+   *  This is what makes gate timing worth anything. Without it a crossing is
+   *  recorded at the next GPS sample, so every time is rounded up to the
+   *  sampling interval - a whole second on a 1 Hz log. At 30 knots that is
+   *  15 metres of slop at each gate, on runs that often last under half a
+   *  minute. Interpolating to the exact point puts the error back down to
+   *  the accuracy of the fixes themselves. */
+  function crossFraction(p1, p2, p3, p4){
+    if (!segmentsCross(p1, p2, p3, p4)) return null;
+    const rx = p2[0] - p1[0], ry = p2[1] - p1[1];
+    const sx = p4[0] - p3[0], sy = p4[1] - p3[1];
+    const denom = rx * sy - ry * sx;
+    if (denom === 0) return null;                    // parallel
+    const f = ((p3[0] - p1[0]) * sy - (p3[1] - p1[1]) * sx) / denom;
+    return (f >= 0 && f <= 1) ? f : null;
+  }
+
+  /** Where along the track each gate is crossed.
+   *  @returns {Array<{i:number, gate:string, t:number}>} in time order */
+  function gateCrossings(){
+    if (!gatesComplete() || !points.length) return [];
+    const A = [gateBuoys[0], gateBuoys[1]];
+    const B = [gateBuoys[2], gateBuoys[3]];
+    const out = [];
+    for (let i = 1; i < points.length; i++){
+      // A crossing is only real if the track was actually being recorded -
+      // the straight line across a signal gap crosses all sorts of things.
+      if (points[i].isGap) continue;
+      const s1 = [points[i-1].lon, points[i-1].lat];
+      const s2 = [points[i].lon, points[i].lat];
+
+      let gate = null, f = crossFraction(s1, s2, A[0], A[1]);
+      if (f !== null) gate = "A";
+      else {
+        f = crossFraction(s1, s2, B[0], B[1]);
+        if (f !== null) gate = "B";
+      }
+      if (!gate) continue;
+
+      // Interpolate the moment of crossing rather than taking the sample
+      // that happens to come after it - unless interpolation is switched off,
+      // in which case fall back to that sample and a whole-segment distance.
+      const t0 = points[i-1].t, t1 = points[i].t;
+      const frac = interpolate ? f : 1;
+      out.push({ i, gate, f: frac, t: t0 + (t1 - t0) * frac });
+    }
+    return out;
+  }
+
+  /** Runs between the gates: every A-to-B or B-to-A pass.
+   *
+   *  Consecutive crossings of the SAME gate are ignored - drifting back and
+   *  forth over one line is not a run. Sorted fastest first, like every
+   *  other result list. */
+  function gateRuns(){
+    const marks = gateCrossings();
+    const runs = [];
+    for (let k = 1; k < marks.length; k++){
+      const from = marks[k-1], to = marks[k];
+      // Only A to B counts. Crossing the same gate twice is drifting about,
+      // and B to A is the return leg - a different thing from the run being
+      // measured, so it is left out rather than mixed into the rankings.
+      if (from.gate !== "A" || to.gate !== "B") continue;
+
+      // Distance measured between the two crossing POINTS, not between the
+      // samples either side of them: the part of the first segment before
+      // gate A and the part of the last one after gate B are not part of the
+      // run, so they are trimmed off proportionally.
+      let dist = (1 - from.f) * (points[from.i].dist || 0);
+      let maxSpeed = 0;
+      for (let i = from.i + 1; i < to.i; i++){
+        dist += points[i].dist || 0;
+        if (points[i].validSeg && points[i].speed > maxSpeed) maxSpeed = points[i].speed;
+      }
+      if (to.i > from.i) dist += to.f * (points[to.i].dist || 0);
+      if (points[to.i].validSeg && points[to.i].speed > maxSpeed) maxSpeed = points[to.i].speed;
+
+      const dur = to.t - from.t;
+      if (dur <= 0) continue;
+
+      runs.push({
+        startIdx: from.i, endIdx: to.i,
+        startT: from.t, endT: to.t,
+        dist, dur, maxSpeed,
+        speed: dist / dur                // average, which is what a gate run is
+      });
+    }
+    return runs.sort((x, y) => y.speed - x.speed);
+  }
+
+  /** Draw the buoys and the two gate lines. */
+  function drawGates(){
+    if (!map || !mapReady || !map.getSource("gates")) return;
+
+    const lines = [], marks = [];
+    gateBuoys.forEach((b, i) => {
+      marks.push({ type:"Feature", properties:{ label: GATE_LABELS[i] },
+                   geometry:{ type:"Point", coordinates: b } });
+    });
+    if (gateBuoys.length >= 2){
+      lines.push({ type:"Feature", properties:{ gate:"A" },
+                   geometry:{ type:"LineString", coordinates:[gateBuoys[0], gateBuoys[1]] } });
+    }
+    if (gateBuoys.length === 4){
+      lines.push({ type:"Feature", properties:{ gate:"B" },
+                   geometry:{ type:"LineString", coordinates:[gateBuoys[2], gateBuoys[3]] } });
+    }
+    map.getSource("gates").setData({ type:"FeatureCollection", features: lines });
+    map.getSource("gate-buoys").setData({ type:"FeatureCollection", features: marks });
+  }
+
+  /** Placement mode on or off. */
+  function setGateMode(on){
+    placingGates = on;
+    const btn = document.getElementById("gatesBtn");
+    if (btn){
+      btn.classList.toggle("active", on);
+      btn.title = on ? "Stop placing gates" : "Place gates";
+    }
+    if (map) map.getCanvas().style.cursor = on ? "crosshair" : "";
+    updateGateUI();
+  }
+
+  function updateGateUI(){
+    const hint  = document.getElementById("gateHint");
+    const clear = document.getElementById("gatesClear");
+    if (clear) clear.classList.toggle("is-hidden", gateBuoys.length === 0);
+
+    if (placingGates && !gatesComplete()){
+      hint.classList.remove("is-hidden");
+      const next = GATE_LABELS[gateBuoys.length];
+      hint.innerHTML = `Click the map to place buoy <b>${next}</b>.<br>` +
+                       `A1-A2 is the start gate, B1-B2 the finish. Runs are counted A to B.`;
+    } else if (placingGates && gatesComplete()){
+      const n = gateRuns().length;
+      hint.classList.remove("is-hidden");
+      hint.innerHTML = n
+        ? `Both gates set. <b>${n}</b> run${n === 1 ? "" : "s"} from A to B &mdash; see the Gates category.`
+        : `Both gates set, but the track never runs from A to B. Try moving them.`;
+      setTimeout(() => hint.classList.add("is-hidden"), 4000);
+    } else {
+      hint.classList.add("is-hidden");
+    }
+  }
+
+  /** Handle a map click while placing. Returns true if it was consumed. */
+  function placeGateBuoy(lngLat){
+    if (!placingGates) return false;
+    if (gatesComplete()) gateBuoys = [];        // start a fresh pair
+    gateBuoys.push([lngLat.lng, lngLat.lat]);
+    drawGates();
+    if (gatesComplete()){
+      setGateMode(false);
+      renderBests();       // the Gates category can appear now
+      renderWaveList();
+    }
+    updateGateUI();
+    return true;
+  }
+
+  function clearGates(){
+    gateBuoys = [];
+    setGateMode(false);
+    drawGates();
+    if (selectedCategory === "gates") selectedCategory = "peak";
+    renderBests();
+    renderWaveList();
+    updateGateUI();
+  }
+
+  // ============================================================
   // SELECTION
   // A set of time windows, chosen by clicking results or ctrl-dragging the
   // timeline. Ctrl-clicking additional results adds them rather than
@@ -1878,45 +2790,77 @@
   // shading, and the summary chip.
   // ============================================================
 
-  /** Index ranges covered by the current selection, sorted and merged.
-   *
-   *  Overlapping picks are merged so the map never draws the same stretch
-   *  twice, and so the combined stats do not count it twice either. */
-  function selectionRanges(){
-    if (!selections.length) return [];
-    const raw = selections.map(sel => {
-      const a = idxAtTime(sel.startT);
-      let b = idxAtTime(sel.endT);
-      if (b < a) b = a;
-      return [a, b];
-    }).sort((x, y) => x[0] - y[0]);
-
-    const merged = [raw[0].slice()];
-    for (let i = 1; i < raw.length; i++){
-      const last = merged[merged.length - 1];
-      if (raw[i][0] <= last[1]) last[1] = Math.max(last[1], raw[i][1]);
-      else merged.push(raw[i].slice());
+  /** Binary search for the first point at or after an elapsed time.
+   *  Called once per pixel column per timeline frame, so it needs to stay
+   *  O(log n). Always returns a valid in-range index (clamps at both ends). */
+  function idxAtTimeIn(pts, tSec){
+    let lo = 0, hi = pts.length - 1;
+    while (lo < hi){
+      const mid = (lo + hi) >> 1;
+      if (pts[mid].t < tSec) lo = mid + 1; else hi = mid;
     }
-    return merged;
+    return lo;
   }
 
-  /** Distance, duration and speeds across everything selected. */
+  /** Selected stretches as index ranges, grouped by session and merged.
+   *
+   *  Overlapping picks within one session are merged so the map never draws
+   *  the same water twice and the combined stats do not count it twice.
+   *  @returns {Array<{s:number, from:number, to:number}>}
+   */
+  function selectionRanges(){
+    const bySession = new Map();
+    selections.forEach(sel => {
+      const S = sessions[sel.s];
+      if (!S) return;
+      const a = idxAtTimeIn(S.points, sel.startT);
+      let b = idxAtTimeIn(S.points, sel.endT);
+      if (b < a) b = a;
+      if (!bySession.has(sel.s)) bySession.set(sel.s, []);
+      // The exact times travel with the indices so the map can draw the
+      // stretch to its real ends rather than to the nearest samples.
+      bySession.get(sel.s).push({ from: a, to: b, startT: sel.startT, endT: sel.endT });
+    });
+
+    const out = [];
+    bySession.forEach((raw, sIdx) => {
+      raw.sort((x, y) => x.from - y.from);
+      const merged = [Object.assign({}, raw[0])];
+      for (let i = 1; i < raw.length; i++){
+        const last = merged[merged.length - 1];
+        if (raw[i].from <= last.to){
+          last.to = Math.max(last.to, raw[i].to);
+          last.endT = Math.max(last.endT, raw[i].endT);
+          last.startT = Math.min(last.startT, raw[i].startT);
+        } else {
+          merged.push(Object.assign({}, raw[i]));
+        }
+      }
+      merged.forEach(r => out.push({ s: sIdx, from: r.from, to: r.to,
+                                     startT: r.startT, endT: r.endT }));
+    });
+    return out;
+  }
+
+  /** Distance, duration and speeds across everything selected, from whichever
+   *  sessions it came from. */
   function selectionStats(){
     const ranges = selectionRanges();
     if (!ranges.length) return null;
     let dist = 0, maxSpeed = 0, dur = 0;
-    for (const [a, b] of ranges){
-      for (let i = a + 1; i <= b; i++){
-        const p = points[i];
+    const seenSessions = new Set();
+    for (const { s: sIdx, from, to } of ranges){
+      const pts = sessions[sIdx].points;
+      seenSessions.add(sIdx);
+      for (let i = from + 1; i <= to; i++){
+        const p = pts[i];
         dist += p.dist || 0;
         if (p.validSeg && p.speed > maxSpeed) maxSpeed = p.speed;
       }
-      dur += points[b].t - points[a].t;
+      dur += pts[to].t - pts[from].t;
     }
-    // Average over the selected time only - with several stretches picked,
-    // the gaps between them are somebody else's problem.
     const avg = dur > 0 ? dist / dur : 0;
-    return { dist, dur, maxSpeed, avg, count: ranges.length };
+    return { dist, dur, maxSpeed, avg, count: ranges.length, sessions: seenSessions.size };
   }
 
   function updateSelectionChip(){
@@ -1926,11 +2870,16 @@
     if (!st){ chip.classList.remove("on"); text.textContent = ""; return; }
     chip.classList.add("on");
 
-    // One stretch gets its clock times; several get a count instead, since
-    // a start and end time means nothing across scattered pieces.
-    const head = st.count === 1
-      ? `${fmtWall(selections[0].startT, true)} &rarr; ${fmtWall(selections[0].endT, true)}`
-      : `<b>${st.count}</b> selected`;
+    // One stretch gets its clock times; several get a count, since a start
+    // and end time means nothing across scattered pieces - let alone across
+    // two different days.
+    let head;
+    if (st.count === 1){
+      head = `${fmtWall(selections[0].startT, true)} &rarr; ${fmtWall(selections[0].endT, true)}`;
+    } else {
+      head = `<b>${st.count}</b> selected`;
+      if (st.sessions > 1) head += ` from ${st.sessions} sessions`;
+    }
 
     text.innerHTML =
       head +
@@ -1940,58 +2889,69 @@
       ` &middot; avg ${toUnit(st.avg).toFixed(1)} ${UNIT_LABEL[unit]}`;
   }
 
-  /** Redraw the map for the current selection.
-   *
-   *  There is no highlight overlay: drawTrack() renders the selected
-   *  stretches and nothing else, so the visible line keeps its ordinary
-   *  speed colours. */
+  /** Redraw the map for the current selection. */
   function drawSelectionOnMap(){
     if (!map) return;
     try { drawTrack(); } catch (e){ console.error("Map redraw failed:", e); }
   }
 
-  /** Replace the selection with a single window. */
+  /** Replace the active session's selection with a single window. Pins from
+   *  other sessions are left alone. */
   function setSelection(t0, t1){
     const lo = Math.min(t0, t1), hi = Math.max(t0, t1);
-    // A ctrl-click with no drag is a clear, not a zero-width selection.
-    if (hi - lo < 1){ clearSelection(); return; }
-    selections = [{ startT: lo, endT: hi }];
+    if (hi - lo < 1){ clearActiveSelection(); return; }
+    selections = selections.filter(sel => sel.s !== activeSession);
+    selections.push({ s: activeSession, startT: lo, endT: hi });
     afterSelectionChange();
   }
 
-  /** Add a window, or remove it if that same window is already picked.
-   *  This is what makes comparing two runs on one map possible. */
+  /** Add a window, or remove it if that exact window is already picked.
+   *  This is what pins a run so it stays on the map. */
   function toggleSelection(t0, t1){
     const lo = Math.min(t0, t1), hi = Math.max(t0, t1);
     if (hi - lo < 1) return;
-    const at = selections.findIndex(s =>
-      Math.abs(s.startT - lo) < 0.001 && Math.abs(s.endT - hi) < 0.001);
+    const at = selections.findIndex(sel => isActiveWindow(sel, lo, hi));
     if (at >= 0) selections.splice(at, 1);
-    else selections.push({ startT: lo, endT: hi });
+    else selections.push({ s: activeSession, startT: lo, endT: hi });
     afterSelectionChange();
   }
 
-  /** True when this exact window is currently selected. */
+  /** True when this window of the ACTIVE session is selected. */
   function isSelected(t0, t1){
-    return selections.some(s =>
-      Math.abs(s.startT - t0) < 0.001 && Math.abs(s.endT - t1) < 0.001);
+    return selections.some(sel => isActiveWindow(sel, t0, t1));
+  }
+
+  /** Does a selection belong to the active session and cover exactly t0-t1? */
+  function isActiveWindow(sel, t0, t1){
+    return sel.s === activeSession &&
+      Math.abs(sel.startT - t0) < 0.001 && Math.abs(sel.endT - t1) < 0.001;
   }
 
   function afterSelectionChange(){
     drawSelectionOnMap();
     updateSelectionChip();
     markSelectedRows();
+    renderSessionTabs();     // pin counts per tab
     scheduleTimeline();
   }
 
+  /** Drop only the active session's picks - used when a timeline drag is
+   *  too short to count as a selection. */
+  function clearActiveSelection(){
+    removeSelections(sel => sel.s === activeSession);
+  }
+
+  /** Drop everything, including pins from other sessions. */
   function clearSelection(){
-    const had = selections.length > 0;
-    selections = [];
+    removeSelections(() => true);
+  }
+
+  function removeSelections(shouldRemove){
+    const had = selections.some(shouldRemove);
+    selections = selections.filter(sel => !shouldRemove(sel));
     document.querySelectorAll(".wave-item").forEach(n => n.classList.remove("pulse"));
-    document.querySelectorAll(".best-chip").forEach(n => n.classList.remove("dim"));
     updateSelectionChip();
-    // Only redraw if something was actually showing, so this stays cheap
-    // when called during setup.
+    renderSessionTabs();
     if (had) drawSelectionOnMap();
     scheduleTimeline();
   }
@@ -2041,17 +3001,12 @@
   function sessionEnd(){ return points[points.length-1].t; }
   function sessionDur(){ return Math.max(1, sessionEnd() - sessionStart()); }
 
-  /** Binary search for the first point at or after an elapsed time.
-   *  Called once per pixel column per frame, so it needs to stay O(log n).
-   *  Always returns a valid in-range index (clamps at both ends). */
-  function idxAtTime(tSec){
-    let lo = 0, hi = points.length - 1;
-    while (lo < hi){
-      const mid = (lo + hi) >> 1;
-      if (points[mid].t < tSec) lo = mid + 1; else hi = mid;
-    }
-    return lo;
-  }
+  /** idxAtTimeIn() for the active session. */
+  function idxAtTime(tSec){ return idxAtTimeIn(points, tSec); }
+
+  /** Plot box inside the timeline canvas, in CSS pixels. Shared by drawing
+   *  and pointer hit-testing so clicks land where the cursor is drawn. */
+  const TL_PAD = { l: 38, r: 8, t: 10, b: 18 };
 
   /** Top of the y-axis in display units: true session max plus 12% headroom
    *  so the fastest peak doesn't touch the ceiling. Uses the real max, not a
@@ -2081,8 +3036,8 @@
 
   /** Clock readings, in the viewer's local time.
    *
-   *  Both formats record UTC - GPX timestamps carry a Z, and the .sbp packed
-   *  datetime is UTC by specification - so this converts. Local is what the
+   *  Every supported format records UTC - GPX timestamps carry a Z, and the
+   *  binary formats store UTC by specification - so this converts. Local is what the
    *  session actually felt like: the hour you were on the water. */
   function fmtWall(tSec, withSeconds){
     const d = wallDate(tSec);
@@ -2115,10 +3070,7 @@
    *  planing threshold, time axis, run bands, cursor.
    *
    *  The canvas is sized to devicePixelRatio (capped at 2) for crisp lines on
-   *  retina screens without quadrupling fill cost on a 3x phone.
-   *
-   *  padL/padR/padT/padB define the plot box. If you change padL, change it
-   *  in timeAtClientX() too or clicks will land offset from the cursor. */
+   *  retina screens without quadrupling fill cost on a 3x phone. */
   function drawTimeline(){
     const canvas = document.getElementById("timelineCanvas");
     if (!canvas || !points.length) return;
@@ -2134,7 +3086,7 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssW, cssH);
 
-    const padL = 38, padR = 8, padT = 10, padB = 18;
+    const padL = TL_PAD.l, padR = TL_PAD.r, padT = TL_PAD.t, padB = TL_PAD.b;
     const plotW = cssW - padL - padR;
     const plotH = cssH - padT - padB;
     if (plotW < 10 || plotH < 10) return;
@@ -2143,15 +3095,9 @@
     const yOf = v => padT + plotH - (v / yMax) * plotH;
     const xOf = t => padL + ((t - tlViewStart) / tlViewSpan) * plotW;
 
-    // ---- horizontal grid + speed labels
-    // Ticks land on round numbers (10, 20, 30…) instead of arbitrary fractions
-    // of the peak. The unit lives in the header above, so the axis stays as
-    // bare numbers.
-    // Canvas takes a literal font string - it can't read CSS variables.
-    // Keep in sync with --font-body.
     // Canvas can't read CSS variables directly, so resolve them once per draw.
     // This is what makes the timeline follow the light/dark theme.
-    const cGrid   = themeColor("--grid");
+    const cGrid  = themeColor("--grid");
     const cText   = themeColor("--text-dim");
     const cThresh = themeColor("--thresh-line");
     const cCursor = themeColor("--cursor-line");
@@ -2160,6 +3106,7 @@
     const cSelEdge = themeColor("--sel-edge");
     const cStroke = themeColor("--marker-stroke");
 
+    // Canvas takes a literal font string. Keep in sync with --font-body.
     ctx.font = "10px 'Open Sans', system-ui, sans-serif";
     ctx.textBaseline = "middle";
     ctx.textAlign = "right";
@@ -2167,6 +3114,10 @@
     const unitEl = document.getElementById("tlUnit");
     if (unitEl) unitEl.textContent = `speed in ${UNIT_LABEL[unit]}`;
 
+    // ---- horizontal grid + speed labels
+    // Ticks land on round numbers (10, 20, 30…) instead of arbitrary fractions
+    // of the peak. The unit lives in the header above, so the axis stays as
+    // bare numbers.
     const niceSteps = [1,2,2.5,5,10,15,20,25,50,100];
     let yStep = niceSteps[niceSteps.length-1];
     for (const s of niceSteps){ if (s >= yMax/5){ yStep = s; break; } }
@@ -2317,7 +3268,7 @@
     el.innerHTML = `<span class="t">${fmtWall(p.t, true)}</span> &middot; <b>${toUnit(p.speed).toFixed(1)} ${UNIT_LABEL[unit]}</b>${runTxt}`;
   }
 
-  /** Move (or lazily create) the map dot that tracks the timeline cursor, so
+  /** Move the map dot that tracks the timeline cursor, so
    *  scrubbing the graph shows you where on the water that moment happened. */
   function updateCursorMarker(){
     const p = points[tlCursorIdx];
@@ -2343,16 +3294,20 @@
     if (!points.length || !map) return -1;
 
     // Search only what is actually drawn, so a click cannot land on a
-    // stretch that is currently hidden. With nothing selected that is the
-    // whole track; with runs selected it is just those.
-    const ranges = selectionRanges();
-    const spans = ranges.length ? ranges : [[0, points.length - 1]];
+    // stretch that is currently hidden. Ranges belonging to OTHER sessions
+    // are skipped: their indices address a different points array, and
+    // clicking a pinned run from another day should not move this session's
+    // cursor to whatever sits at the same index here.
+    const ranges = selectionRanges().filter(r => r.s === activeSession);
+    const spans = ranges.length
+      ? ranges
+      : [{ from: 0, to: points.length - 1 }];
 
     // Coarse pass in degree space (cheap), scaled so longitude doesn't
     // dominate at this latitude.
     const cosLat = Math.cos(latlng.lat * Math.PI / 180);
     let bestIdx = -1, bestD2 = Infinity;
-    for (const [from, to] of spans){
+    for (const { from, to } of spans){
       for (let i = from; i <= to; i++){
         const dLat = points[i].lat - latlng.lat;
         const dLon = (points[i].lon - latlng.lng) * cosLat;
@@ -2391,28 +3346,32 @@
    *  Note it steps by INDEX, not by time: one press = one GPS sample, which
    *  is one second on typical 1Hz trackers. */
   function moveCursor(deltaIdx){
-    tlCursorIdx = Math.max(0, Math.min(points.length - 1, tlCursorIdx + deltaIdx));
-    ensureCursorVisible();
-    updateReadout();
-    updateCursorMarker();
-    scheduleTimeline();
+    setCursorIdx(tlCursorIdx + deltaIdx);
   }
 
   /** Jump the cursor to a given elapsed time. Used by click/drag scrubbing
    *  and by sidebar run clicks. */
   function setCursorToTime(tSec){
-    tlCursorIdx = idxAtTime(tSec);
+    setCursorIdx(idxAtTime(tSec));
+  }
+
+  /** Place the cursor on a point index and resync everything that shows it. */
+  function setCursorIdx(idx){
+    tlCursorIdx = Math.max(0, Math.min(points.length - 1, idx));
     ensureCursorVisible();
     updateReadout();
     updateCursorMarker();
     scheduleTimeline();
   }
 
-  /** Zoom about the cursor (factor < 1 zooms in, > 1 out), holding the cursor
-   *  at the same screen position so you don't lose your place. Clamped between
-   *  a 20s floor and the full session. */
-  function zoomTimeline(factor){
-    const anchor = points[tlCursorIdx] ? points[tlCursorIdx].t : tlViewStart + tlViewSpan/2;
+  /** Zoom (factor < 1 zooms in, > 1 out) about an anchor time, holding it at
+   *  the same screen position so you don't lose your place. The anchor is the
+   *  time under the mouse for wheel zoom, otherwise the cursor. Clamped
+   *  between a 20s floor and the full session. */
+  function zoomTimeline(factor, anchorT){
+    const anchor = typeof anchorT === "number" ? anchorT
+                 : points[tlCursorIdx] ? points[tlCursorIdx].t
+                 : tlViewStart + tlViewSpan/2;
     const rel = (anchor - tlViewStart) / tlViewSpan;
     const minSpan = Math.min(20, sessionDur());
     tlViewSpan = Math.max(minSpan, Math.min(sessionDur(), tlViewSpan * factor));
@@ -2421,10 +3380,13 @@
     scheduleTimeline();
   }
 
-  /** Reset the timeline for a newly loaded session: full zoom out, cursor at
-   *  the start, stale map dot cleared. */
+  /** Reset the timeline for the active session: full zoom out, cursor at the
+   *  start, stale map dot cleared.
+   *
+   *  Deliberately does NOT clear the selection - switching sessions has to
+   *  leave pinned runs alone, since holding them across a switch is the
+   *  reason for having several sessions loaded at all. */
   function initTimeline(){
-    clearSelection();
     tlViewStart = sessionStart();
     tlViewSpan = sessionDur();
     tlCursorIdx = 0;
@@ -2440,15 +3402,36 @@
    *  invalid ones - you did still travel that ground); speed stats use only
    *  valid segments so recording gaps can't fake a top speed. */
   function renderStats(){
-    const validPts = points.filter(p=>p.validSeg);
     const totalDist = points.reduce((s,p)=>s+(p.dist||0),0);
     const totalDur = hasTime ? (points[points.length-1].t - points[0].t) : null;
-    const maxSpeed = validPts.length ? Math.max(...validPts.map(p=>p.speed)) : 0;
+    // A plain loop, not Math.max(...speeds): spreading passes every sample as
+    // a function argument, which overflows the stack somewhere past ~120k
+    // points - a few hours at 10 Hz.
+    let maxSpeed = 0;
+    for (const p of points) if (p.validSeg && p.speed > maxSpeed) maxSpeed = p.speed;
 
     document.getElementById("mDist").textContent = toDistUnit(totalDist).toFixed(2) + " " + DIST_LABEL[unit];
     document.getElementById("mDuration").textContent = totalDur!=null ? fmtDuration(totalDur) : "—";
     document.getElementById("mMaxSpeed").textContent = hasTime ? toUnit(maxSpeed).toFixed(1) + " " + UNIT_LABEL[unit] : "—";
     document.getElementById("mWaves").textContent = hasTime ? waves.length : "—";
+  }
+
+  /** Set the reference speed the colour ramp is scaled against.
+   *
+   *  A 97th percentile rather than the true maximum, so one bad fix can't
+   *  wash out the whole palette. Lives here rather than inside drawTrack
+   *  because the timeline needs it too, and the timeline can render before
+   *  the map style has finished loading.
+   */
+  function computeSpeedRef(){
+    // Across EVERY loaded session, not just the active one: with runs from
+    // two sessions on the same map, a given colour has to mean the same
+    // speed in both or the comparison is a lie.
+    const speeds = [];
+    const pools = sessions.length ? sessions.map(S => S.points) : [points];
+    pools.forEach(pts => pts.forEach(p => { if (p.validSeg) speeds.push(p.speed); }));
+    maxSpeedRef = speeds.length ? percentile(speeds, 0.97) : 1;
+    if (maxSpeedRef <= 0) maxSpeedRef = 1;
   }
 
   /** Re-derive runs and redraw everything. Called on load and whenever the
@@ -2459,25 +3442,10 @@
    *  some device, the numbers are already on screen rather than the page
    *  ending up blank. (This is exactly how an earlier bug presented, so the
    *  ordering is intentional - please keep it.) */
-  /** Set the reference speed the colour ramp is scaled against.
-   *
-   *  A 97th percentile rather than the true maximum, so one bad fix can't
-   *  wash out the whole palette. Lives here rather than inside drawTrack
-   *  because the timeline needs it too, and the timeline can render before
-   *  the map style has finished loading.
-   */
-  function computeSpeedRef(){
-    const speeds = points.filter(p => p.validSeg).map(p => p.speed);
-    maxSpeedRef = speeds.length ? percentile(speeds, 0.97) : 1;
-    if (maxSpeedRef <= 0) maxSpeedRef = 1;
-  }
-
   function rebuildAll(){
     const threshMs = PLANING_THRESHOLD_KMH/3.6;
     waves = hasTime ? detectWaves(points, threshMs, 1.2) : [];
     computeSpeedRef();
-    // Stats first: even if map rendering hits a browser limit below,
-    // the numbers the person actually asked for are already on screen.
     renderStats();
     renderBests();
     renderWaveList();
@@ -2491,81 +3459,248 @@
   // LOAD FLOW
   // ============================================================
 
-  /** Take raw points, run the pipeline, swap the UI from dropzone to
-   *  dashboard. The brief setTimeout lets the layout settle so Leaflet and
-   *  the canvas measure a real size before their first draw.
-   *  @param {Array} rawPoints from parseGPX() or parseSBP()
-   *  @param {string} label shown under the title (usually the filename) */
-  function loadPoints(rawPoints, label){
-    try {
-      if (rawPoints.length < 2) throw new Error("Not enough track points in this file.");
-      points = computeDerived(rawPoints);
-      lastFitKey = null;   // new session: always fit, even if the range key repeats
-      document.getElementById("emptyWrap").style.display = "none";
-      document.getElementById("dash").style.display = "flex";
-      document.getElementById("sessionMeta").style.display = "flex";
-      document.getElementById("tagline").textContent = label || "Session loaded.";
-      if (!map) initMap();
-      setTimeout(() => {
-        try {
-          map.resize();
-          rebuildAll();
-          if (hasTime){
-            document.getElementById("timeline").style.display = "flex";
-            initTimeline();
-          } else {
-            document.getElementById("timeline").style.display = "none";
-          }
-        }
-        catch (e){ console.error("Rendering the session failed:", e); showError("Something went wrong rendering this session — the console has details."); }
-      }, 60);
-    } catch (e){
-      showError(e.message);
-    }
+  /** Add a parsed track to the session list and switch to it.
+   *
+   *  Each session keeps its own points and flags. The module-level globals
+   *  always mirror the active one, so everything downstream carries on
+   *  reading `points` and `waves`.
+   *  @param {Array} rawPoints from any parser in TRACK_FORMATS
+   *  @param {string} label shown under the title (usually the filename)
+   *  @throws if there are too few points to work with
+   */
+  function addSession(rawPoints, label){
+    if (rawPoints.length < 2) throw new Error("Not enough track points in this file.");
+
+    // computeDerived writes to the shared hasTime / deviceSpeedInUse flags,
+    // so capture them straight after it runs.
+    const pts = computeDerived(rawPoints);
+    sessions.push({
+      name: label || `Session ${sessions.length + 1}`,
+      points: pts,
+      hasTime,
+      deviceSpeedInUse
+    });
+    activateSession(sessions.length - 1, true);
   }
 
-  /** Surface a message in the dropzone. Parse/read failures only. */
+  /** Make a session the active one and rebuild everything around it. */
+  function activateSession(index, isNew){
+    const S = sessions[index];
+    if (!S) return;
+    activeSession = index;
+
+    points = S.points;
+    hasTime = S.hasTime;
+    deviceSpeedInUse = S.deviceSpeedInUse;
+
+    lastFitKey = null;   // a different track always deserves a fresh fit
+
+    document.getElementById("emptyWrap").style.display = "none";
+    document.getElementById("dash").style.display = "flex";
+    document.getElementById("sessionMeta").style.display = "flex";
+    document.getElementById("tagline").textContent = S.name;
+    renderSessionTabs();
+
+    if (!map) initMap();
+
+    const render = () => {
+      try {
+        map.resize();
+        rebuildAll();
+        if (hasTime){
+          document.getElementById("timeline").style.display = "flex";
+          initTimeline();
+        } else {
+          document.getElementById("timeline").style.display = "none";
+        }
+      } catch (e){
+        console.error("Rendering the session failed:", e);
+        showError("Something went wrong rendering this session — the console has details.");
+      }
+    };
+
+    // A brand new session needs the layout to settle before the map and
+    // canvas can measure themselves; switching between loaded ones does not.
+    if (isNew) setTimeout(render, 60);
+    else render();
+  }
+
+  /** Draw the session switcher under the wordmark.
+   *
+   *  A dropdown listing every loaded track, each showing how many stretches
+   *  it is pinning onto the map and carrying a close button, with an
+   *  "Add track" entry at the bottom. */
+  function renderSessionTabs(){
+    const btn    = document.getElementById("sessionBtn");
+    const caret  = document.getElementById("sessionCaret");
+    const menu   = document.getElementById("sessionMenu");
+    if (!btn || !menu) return;
+
+    const open = sessions.length > 0;
+    btn.classList.toggle("switchable", open);
+    caret.classList.toggle("is-hidden", !open);
+    if (!open) setSessionMenu(false);
+
+    menu.innerHTML = "";
+    sessions.forEach((S, i) => {
+      const pins = selections.filter(sel => sel.s === i).length;
+      const row = document.createElement("div");
+      row.className = "session-row" + (i === activeSession ? " active" : "");
+      row.innerHTML =
+        `<span class="sr-name"></span>` +
+        (pins ? `<span class="sr-pins" title="${pins} pinned on the map">${pins}</span>` : "") +
+        `<button class="sr-close" type="button" title="Close this track">&times;</button>`;
+      // A file name is user data, so it goes in as text rather than markup.
+      row.querySelector(".sr-name").textContent = S.name;
+
+      row.addEventListener("click", () => {
+        setSessionMenu(false);
+        if (i !== activeSession) activateSession(i, false);
+      });
+      row.querySelector(".sr-close").addEventListener("click", (e) => {
+        e.stopPropagation();          // closing is not switching
+        closeSession(i);
+      });
+      menu.appendChild(row);
+    });
+
+    const add = document.createElement("div");
+    add.className = "session-row session-add";
+    add.textContent = "+ Add track";
+    add.addEventListener("click", () => {
+      setSessionMenu(false);
+      openFilePicker();
+    });
+    menu.appendChild(add);
+  }
+
+  function setSessionMenu(open){
+    const menu = document.getElementById("sessionMenu");
+    const btn  = document.getElementById("sessionBtn");
+    menu.classList.toggle("is-hidden", !open);
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  /** Close a loaded track.
+   *
+   *  Its pins go with it, and every remaining selection has its session
+   *  index shifted down to match the new array positions - otherwise pins
+   *  would silently reattach to the wrong track. Closing the last one
+   *  returns to the dropzone. */
+  function closeSession(index){
+    if (!sessions[index]) return;
+    sessions.splice(index, 1);
+
+    selections = selections
+      .filter(sel => sel.s !== index)
+      .map(sel => sel.s > index ? { ...sel, s: sel.s - 1 } : sel);
+
+    if (!sessions.length){
+      selections = [];
+      points = [];
+      waves = [];
+      activeSession = 0;
+      setSessionMenu(false);
+      showDropzone();
+      return;
+    }
+
+    // Keep looking at the same track where possible, otherwise the one that
+    // slid into its place.
+    const next = index < activeSession ? activeSession - 1
+               : Math.min(activeSession, sessions.length - 1);
+    activateSession(next, false);
+  }
+
+  /** Surface a load or render failure.
+   *
+   *  With tracks already open it appears as a notice over the app, so a bad
+   *  file doesn't hide the sessions you were looking at. With nothing open it
+   *  goes in the dropzone, which is on screen anyway. */
   function showError(msg){
-    // The message lives inside the dropzone, so make sure the dropzone is
-    // actually on screen. Picking an unreadable file while a session is open
-    // would otherwise fail in silence.
+    if (sessions.length){
+      showNotice(msg);
+      return;
+    }
     showDropzone();
     const el = document.getElementById("errorMsg");
     el.textContent = msg;
     el.style.display = "block";
   }
 
-  /** Read a File (from the picker or a drop) and push it through the pipeline. */
-  function handleFile(file){
+  /** Read one File and hand its points back. */
+  function readTrack(file){
+    return new Promise((resolve, reject) => {
+      const format = TRACK_FORMATS[trackFormat(file.name)];
+      if (!format){ reject(new Error("Unsupported file type.")); return; }
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          resolve(format.parse(reader.result));
+        } catch (e){ reject(e); }
+      };
+      reader.onerror = () => reject(new Error("Couldn't read that file."));
+      if (format.binary) reader.readAsArrayBuffer(file);
+      else reader.readAsText(file);
+    });
+  }
+
+  /** Load one or more files as sessions.
+   *
+   *  Read in order so the tabs match the order you picked them, and added
+   *  one at a time so a single bad file does not sink the rest of the batch -
+   *  you get the sessions that worked plus a note about the one that didn't.
+   */
+  async function handleFiles(fileList){
+    const files = Array.from(fileList || []).filter(f => trackFormat(f.name));
+    if (!files.length){
+      showError(`No supported track files in that selection (${supportedExtensions()}).`);
+      return;
+    }
     document.getElementById("errorMsg").style.display = "none";
-    const label = file.name.replace(/\.(gpx|sbp)$/i, "");
-    const isBinary = /\.sbp$/i.test(file.name);
-    const reader = new FileReader();
 
-    reader.onload = () => {
+    const failed = [];
+    for (const file of files){
+      const label = file.name.replace(TRACK_EXT_RE, "");
       try {
-        const pts = isBinary
-          ? parseSBP(reader.result)
-          : parseGPX(reader.result);
-        loadPoints(pts, label);
-      } catch (e){ showError(e.message); }
-    };
-    reader.onerror = () => showError("Couldn't read that file.");
+        const pts = await readTrack(file);
+        addSession(pts, label);
+      } catch (e){
+        failed.push(`${file.name}: ${e.message}`);
+      }
+    }
 
-    // .sbp is binary, .gpx is XML text - they need different read modes.
-    if (isBinary) reader.readAsArrayBuffer(file);
-    else reader.readAsText(file);
+    if (failed.length) showError(failed.join("  |  "));
+  }
+
+  let noticeTimer = null;
+
+  /** A dismissable message pinned over the app. Clears itself after a while,
+   *  longer for longer messages so there is time to read them. */
+  function showNotice(msg){
+    const box = document.getElementById("notice");
+    document.getElementById("noticeText").textContent = msg;
+    box.classList.remove("is-hidden");
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(hideNotice, Math.min(15000, 5000 + msg.length * 40));
+  }
+
+  function hideNotice(){
+    clearTimeout(noticeTimer);
+    document.getElementById("notice").classList.add("is-hidden");
   }
 
   // ============================================================
   // UI WIRING
-  // File picker, drag & drop, unit switch, basemap panel.
+  // File picker, drag & drop, unit and interpolation settings.
   // ============================================================
   const dropzone = document.getElementById("dropzone");
   const fileInput = document.getElementById("fileInput");
 
+  document.getElementById("noticeClose").addEventListener("click", hideNotice);
+
   document.getElementById("chooseFileBtn").addEventListener("click", () => fileInput.click());
-  fileInput.addEventListener("change", (e) => { if (e.target.files[0]) handleFile(e.target.files[0]); });
+  fileInput.addEventListener("change", (e) => { if (e.target.files.length) handleFiles(e.target.files); });
 
   ["dragenter","dragover"].forEach(evt => dropzone.addEventListener(evt, (e) => {
     e.preventDefault(); dropzone.classList.add("drag");
@@ -2574,8 +3709,20 @@
     e.preventDefault(); dropzone.classList.remove("drag");
   }));
   dropzone.addEventListener("drop", (e) => {
-    const f = e.dataTransfer.files[0];
-    if (f) handleFile(f);
+    if (e.dataTransfer.files.length) handleFiles(e.dataTransfer.files);
+  });
+
+  // ---------------- Session menu ----------------
+  document.getElementById("sessionBtn").addEventListener("click", (e) => {
+    if (!sessions.length) return;         // nothing open yet
+    e.stopPropagation();
+    const menu = document.getElementById("sessionMenu");
+    setSessionMenu(menu.classList.contains("is-hidden"));
+  });
+  document.getElementById("sessionMenu").addEventListener("click", (e) => e.stopPropagation());
+  document.addEventListener("click", () => setSessionMenu(false));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") setSessionMenu(false);
   });
 
   // ---------------- Page zoom suppression ----------------
@@ -2601,46 +3748,17 @@
   // Keyboard zoom (Ctrl and +/-/0) is deliberately left alone. Someone who
   // presses it means it, and it is the only way to make the interface bigger.
 
-  // ---------------- Display menu ----------------
-  const displayBtn  = document.getElementById("displayBtn");
-  const displayMenu = document.getElementById("displayMenu");
-
-  function setMenu(open){
-    displayMenu.classList.toggle("is-hidden", !open);
-    displayBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  /** Open the file picker to add tracks. Straight to the picker rather than
+   *  back to the dropzone, so the open session stays put until a file is
+   *  actually chosen and cancelling leaves you where you were. */
+  function openFilePicker(){
+    fileInput.value = "";      // so re-picking the same file still fires
+    fileInput.click();
   }
-
-  displayBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    setMenu(displayMenu.classList.contains("is-hidden"));
-  });
-
-  // Clicks inside the panel must not close it - changing units and then the
-  // basemap in one visit is the normal case.
-  displayMenu.addEventListener("click", (e) => e.stopPropagation());
-
-  document.addEventListener("click", () => setMenu(false));
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !displayMenu.classList.contains("is-hidden")) setMenu(false);
-  });
-
-  // Straight to the file picker rather than back to the dropzone: with a
-  // session already open, the dropzone is a step you have to click through
-  // rather than something you wanted to see. The current session stays put
-  // until a new file is actually chosen, so cancelling leaves you where you
-  // were instead of on an empty screen.
-  document.getElementById("newFileBtn").addEventListener("click", () => {
-    setMenu(false);
-    if (points.length){
-      fileInput.value = "";      // so re-picking the same file still fires
-      fileInput.click();
-      return;
-    }
-    showDropzone();
-  });
 
   /** Return to the empty state. */
   function showDropzone(){
+    renderSessionTabs();
     document.getElementById("emptyWrap").style.display = "flex";
     document.getElementById("dash").style.display = "none";
     document.getElementById("timeline").style.display = "none";
@@ -2652,6 +3770,7 @@
     const btn = e.target.closest("button"); if (!btn) return;
     unit = btn.dataset.unit;
     document.querySelectorAll("#unitSeg button").forEach(b => b.classList.toggle("active", b===btn));
+    saveSettings();
     if (points.length){ rebuildAll(); updateReadout(); updateSelectionChip(); }
   });
 
@@ -2659,16 +3778,13 @@
   // Dark is the default; the toggle flips a data-theme attribute on <html>
   // and every colour follows, because they all resolve from CSS variables.
   // The map and timeline need an explicit redraw since their colours were
-  // baked into canvas/Leaflet at draw time rather than being live CSS.
+  // baked into canvas/MapLibre at draw time rather than being live CSS.
   function applyTheme(mode){
     const root = document.documentElement;
     if (mode === "light") root.setAttribute("data-theme", "light");
     else root.removeAttribute("data-theme");
 
-    const btn = document.getElementById("themeToggle");
-    btn.setAttribute("aria-pressed", mode === "light" ? "true" : "false");
-    document.getElementById("themeIcon").textContent  = mode === "light" ? "☀" : "☾";
-    document.getElementById("themeLabel").textContent = mode === "light" ? "Light" : "Dark";
+    syncThemeButton(mode);
 
     // The basemap has its own control now, so a theme change only repaints
     // the app's own layers.
@@ -2678,47 +3794,122 @@
     if (points.length && hasTime){ updateCursorMarker(); scheduleTimeline(); }
   }
 
+  /** Icon shows the theme a click switches TO, like the map button. */
+  function syncThemeButton(mode){
+    const btn = document.getElementById("themeToggle");
+    const light = mode === "light";
+    btn.innerHTML = light ? ICON_MOON : ICON_SUN;
+    btn.title = light ? "Dark theme" : "Light theme";
+    btn.setAttribute("aria-label", btn.title);
+  }
+  syncThemeButton(currentTheme);
+
   document.getElementById("themeToggle").addEventListener("click", () => {
     currentTheme = currentTheme === "dark" ? "light" : "dark";
+    themeChosen = true;
     applyTheme(currentTheme);
+    saveSettings();
   });
 
   // ---------------- Desktop shell hook ----------------
   // The Tauri wrapper calls this when the app is launched by double-clicking
-  // a .gpx file, or when one is opened while the app is already running.
-  // Harmless in a plain browser - nothing ever calls it.
+  // a track file, or when one is opened while the app is already running.
+  // `kind` is the file extension. Harmless in a plain browser - nothing
+  // ever calls it.
   window.__windlogOpenTrack = function(name, kind, payload){
     try {
-      const label = String(name || "Session").replace(/\.(gpx|sbp)$/i, "");
-      let pts;
-      if (kind === "sbp"){
+      const label = String(name || "Session").replace(TRACK_EXT_RE, "");
+      const format = TRACK_FORMATS[kind];
+      if (!format) throw new Error(`Unsupported file type: .${kind}`);
+      let data = payload;
+      if (format.binary){
         // Binary, so it arrives base64 encoded - turn it back into bytes.
         const bin = atob(payload);
         const bytes = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        pts = parseSBP(bytes.buffer);
-      } else {
-        pts = parseGPX(payload);
+        data = bytes.buffer;
       }
-      loadPoints(pts, label);
+      addSession(format.parse(data), label);
     } catch (e){
-      document.getElementById("emptyWrap").style.display = "flex";
       showError(e.message);
     }
   };
 
-  document.getElementById("basemapSeg").addEventListener("click", (e) => {
-    const btn = e.target.closest("button"); if (!btn) return;
-    document.querySelectorAll("#basemapSeg button").forEach(b => b.classList.toggle("active", b===btn));
-    basemapMode = btn.dataset.basemap;
-    setBasemapStyle();
+  document.getElementById("interpBtn").addEventListener("click", (e) => {
+    interpolate = !interpolate;
+    e.currentTarget.setAttribute("aria-pressed", interpolate ? "true" : "false");
+    saveSettings();
+    // Every result depends on this, so recompute rather than patch.
+    if (points.length){
+      renderBests();
+      renderWaveList();
+      updateSelectionChip();
+    }
   });
+
+  // ---------------- Saved settings ----------------
+  // Units, interpolation and both themes survive a restart. Stored in
+  // localStorage, which the desktop app keeps in its own data folder. Every
+  // read and write is guarded: storage can be unavailable (private windows,
+  // locked-down browsers) and the app must still work, just without memory.
+  const SETTINGS_KEY = "gpsflow.settings";     // also read in <head> for the theme
+
+  function loadSettings(){
+    try { return JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; }
+    catch (e){ return {}; }
+  }
+
+  function saveSettings(){
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify({
+        unit,
+        interpolate,
+        basemap: basemapMode,
+        // Only once picked by hand; until then the app follows the system.
+        theme: themeChosen ? currentTheme : undefined
+      }));
+    } catch (e){ /* not saved - nothing else depends on it */ }
+  }
+
+  const savedSettings = loadSettings();
+
+  /** True once the theme has been picked by hand, which stops it following
+   *  the operating system. */
+  let themeChosen = savedSettings.theme === "light" || savedSettings.theme === "dark";
+
+  if (UNIT_FACTOR[savedSettings.unit]){
+    unit = savedSettings.unit;
+    document.querySelectorAll("#unitSeg button")
+      .forEach(b => b.classList.toggle("active", b.dataset.unit === unit));
+  }
+  if (typeof savedSettings.interpolate === "boolean"){
+    interpolate = savedSettings.interpolate;
+    document.getElementById("interpBtn").setAttribute("aria-pressed", interpolate ? "true" : "false");
+  }
+  // The map is created on first load, so setting the mode is enough.
+  if (savedSettings.basemap === "light" || savedSettings.basemap === "dark"){
+    basemapMode = savedSettings.basemap;
+  }
+
+  // Follow the system theme live until one is chosen in the app. The query
+  // is kept in a variable: an unreferenced MediaQueryList can be garbage
+  // collected, taking its listener with it.
+  const systemLightQuery = window.matchMedia ? matchMedia("(prefers-color-scheme: light)") : null;
+  if (systemLightQuery){
+    systemLightQuery.addEventListener("change", (e) => {
+      if (themeChosen) return;
+      currentTheme = e.matches ? "light" : "dark";
+      applyTheme(currentTheme);
+    });
+  }
 
   // Clicking the track jumps the cursor to that moment. The tolerance is in
   // screen pixels, so it feels the same however far you are zoomed in.
   function wireMapClick(){
     if (!map) return;
     map.on("click", (e) => {
+      // Placement mode owns the click; jumping the cursor can wait.
+      if (placeGateBuoy(e.lngLat)) return;
       if (!points.length || !hasTime) return;
       const idx = nearestPointIndex({ lat: e.lngLat.lat, lng: e.lngLat.lng }, 25);
       if (idx < 0) return;              // clicked empty water - ignore
@@ -2737,14 +3928,11 @@
 
   const tlCanvas = document.getElementById("timelineCanvas");
 
-  /** Map a viewport x-coordinate to an elapsed time in the current view.
-   *  padL/padR MUST match drawTimeline() or the cursor lands offset from the
-   *  pointer. */
+  /** Map a viewport x-coordinate to an elapsed time in the current view. */
   function timeAtClientX(clientX){
     const rect = tlCanvas.getBoundingClientRect();
-    const padL = 38, padR = 8;   // must match drawTimeline
-    const plotW = rect.width - padL - padR;
-    const rel = Math.max(0, Math.min(1, (clientX - rect.left - padL) / plotW));
+    const plotW = rect.width - TL_PAD.l - TL_PAD.r;
+    const rel = Math.max(0, Math.min(1, (clientX - rect.left - TL_PAD.l) / plotW));
     return tlViewStart + rel * tlViewSpan;
   }
 
@@ -2791,7 +3979,8 @@
     if (!points.length || !hasTime) return;
     e.preventDefault();
     if (e.ctrlKey || Math.abs(e.deltaY) > Math.abs(e.deltaX)){
-      zoomTimeline(e.deltaY > 0 ? 1.15 : 0.87);
+      // Zoom towards whatever is under the pointer, like the map does.
+      zoomTimeline(e.deltaY > 0 ? 1.15 : 0.87, timeAtClientX(e.clientX));
     } else {
       tlViewStart += (e.deltaX / tlCanvas.clientWidth) * tlViewSpan;
       clampView();
@@ -2810,8 +3999,8 @@
     switch (e.key){
       case "ArrowRight": e.preventDefault(); moveCursor(fast); break;
       case "ArrowLeft":  e.preventDefault(); moveCursor(-fast); break;
-      case "Home":       e.preventDefault(); tlCursorIdx = 0; ensureCursorVisible(); updateReadout(); updateCursorMarker(); scheduleTimeline(); break;
-      case "End":        e.preventDefault(); tlCursorIdx = points.length-1; ensureCursorVisible(); updateReadout(); updateCursorMarker(); scheduleTimeline(); break;
+      case "Home":       e.preventDefault(); setCursorIdx(0); break;
+      case "End":        e.preventDefault(); setCursorIdx(points.length - 1); break;
       case "+": case "=": e.preventDefault(); zoomTimeline(0.5); break;
       case "-": case "_": e.preventDefault(); zoomTimeline(2); break;
       case "Escape": if (selections.length){ e.preventDefault(); clearSelection(); } break;

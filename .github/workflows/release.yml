@@ -118,8 +118,8 @@ jobs:
             `.deb` for Debian and Ubuntu.
 
             No installer needed: `dist/index.html` opens in any browser and
-            does everything the app does, apart from opening `.gpx` and
-            `.sbp` files by double-click.
+            does everything the app does, apart from opening track files
+            by double-click.
           releaseDraft: true      # review before it goes public
           prerelease: false
           args: ${{ matrix.args }}
