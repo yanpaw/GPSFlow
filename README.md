@@ -80,9 +80,7 @@ association.
 See [BUILDING.md](BUILDING.md). Only needed if you want to compile it — the
 Releases page has ready-made installers.
 
-## Credits
-
-Built by Florian Hallbauer.
+## Credit
 
 The binary formats were decoded with the help of
 [Logiqx's GPS Wizard format notes](https://logiqx.github.io/gps-wizard/).
