@@ -6,7 +6,7 @@ As a hobby-windsurfer, and I wanted a quicker way to look at my own tracks
 after a session, so I built this. Sharing it in case it's useful to anyone
 else.
 
-  ![GPSFlow](https://github.com/user-attachments/assets/94b39fb4-a445-4f04-81f1-3d4a195bea72)
+  ![GPSFlow](https://github.com/user-attachments/assets/0ea9e411-0ab2-4376-8430-650aef2820d0)
      
 
 ## What it reads
