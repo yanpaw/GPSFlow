@@ -11,3 +11,7 @@ dist/vendor/fonts.css
 dist/vendor/*.woff2
 
 .DS_Store
+
+# Real recordings for tests/parsers.test.js. Not committed: they are other
+# people's tracks, and the gps-wizard samples are GPL-licensed.
+tests/samples/

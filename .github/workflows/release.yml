@@ -117,9 +117,9 @@ jobs:
             **Linux** — `.AppImage` (runs anywhere, `chmod +x` it first) or
             `.deb` for Debian and Ubuntu.
 
-            No installer needed: `dist/index.html` opens in any browser and
-            does everything the app does, apart from opening track files
-            by double-click.
+            No installer needed: open `dist/index.html` from the source in
+            any browser and it does everything the app does, apart from
+            opening track files by double-click.
           releaseDraft: true      # review before it goes public
           prerelease: false
           args: ${{ matrix.args }}

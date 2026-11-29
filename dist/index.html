@@ -5,8 +5,8 @@
   ============================================================================
 
   WHAT IT IS
-  A single self-contained HTML file. Drop GPS tracks on it (.gpx, .sbp,
-  .sbn, .fit, .ubx, .oao, .gpy) and it shows:
+  This page plus parsers.js (the file readers). Drop GPS tracks on it
+  (.gpx, .sbp, .sbn, .fit, .ubx, .oao, .gpy) and it shows:
     - the route on a map, coloured by speed
     - session totals (distance, duration, top speed, number of runs)
     - a list of detected "runs" (sustained planing bursts), fastest first
@@ -30,8 +30,8 @@
     file -> parse*() -> computeDerived() -> detectWaves() -> render*()
 
     parseGPX()       raw XML  -> [{lat, lon, time, ele, deviceSpeed?}]
-    parseSBP() etc.  raw bytes -> the same shape; see TRACK_FORMATS
-    computeDerived() adds per-point speed/distance/elapsed-time, sets hasTime
+    parseSBP() etc.  raw bytes -> the same shape; see parsers.js
+    computeDerived() adds per-point speed/distance/elapsed-time
     detectWaves()    scans for runs above PLANING_THRESHOLD_KMH
     rebuildAll()     redraws stats, run list, map track and timeline
 
@@ -85,9 +85,15 @@
 <link rel="stylesheet" href="vendor/fonts.css">
 <script src="vendor/maplibre-gl.js"></script>
 <script>
-  // MapLibre is only touched once a file is loaded, so an async fallback has
-  // ample time to arrive before it is needed.
-  if (!window.maplibregl) {
+  // Without the vendored copy, MapLibre comes from the CDN and arrives a
+  // moment after the page - possibly after a file has already been handed
+  // over (double-clicking a track launches the app with it). So the map
+  // waits on this promise rather than assuming MapLibre is there.
+  // The CDN host must be allowed in the app's CSP for both scripts and
+  // styles (tauri.conf.json); without the stylesheet the map controls lose
+  // their positions.
+  window.mapLibreReady = new Promise(function(resolve, reject){
+    if (window.maplibregl){ resolve(); return; }
     console.warn("Vendored MapLibre missing - falling back to CDN. Run scripts/vendor-assets.sh for offline use.");
     var lcss = document.createElement("link");
     lcss.rel = "stylesheet";
@@ -95,8 +101,10 @@
     document.head.appendChild(lcss);
     var ljs = document.createElement("script");
     ljs.src = "https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js";
+    ljs.onload = function(){ resolve(); };
+    ljs.onerror = function(){ reject(new Error("The map library couldn't be loaded.")); };
     document.head.appendChild(ljs);
-  }
+  });
 </script>
 <style>
   /* ------------------------------------------------------------------
@@ -104,16 +112,18 @@
      Dark nautical palette. --ocean/--seafoam/--sand/--coral double as the
      speed ramp: the same four colours are hardcoded as RGB triplets in
      COLOR_STOPS in the script, so if you restyle here, update those too.
+
+     Accent roles: --seafoam means "selected / on" everywhere (tabs, toggles,
+     map buttons, selections); --coral means speed (run bands, speeds, pins).
      ------------------------------------------------------------------ */
   :root{
-    /* Dark theme (default). The original ocean palette, pulled a few stops
-       darker than it started. Light theme overrides live in the block below;
+    /* Dark theme (default). Light theme overrides live in the block below;
        every colour the app draws - including the <canvas> timeline - comes
        from these variables, so the two themes stay in sync automatically. */
     --bg: #061019;
-    --bg-deep: #030A10;
     --panel: #0A1A23;
     --panel-2: #10242F;
+    --panel-glass: rgba(10,26,35,0.82);  /* over the map */
     --line: rgba(234,243,241,0.10);
     --line-strong: rgba(234,243,241,0.20);
     --text: #EAF3F1;
@@ -124,8 +134,12 @@
     --coral: #E5533C;
     --btn-hover: #57cdbc;
     --on-accent: #04211D;      /* text sitting on a --seafoam fill */
+    --accent-soft: rgba(63,191,173,0.14);
+    --accent-line: rgba(63,191,173,0.45);
     --track-gap: #5b6f73;      /* recording-gap segments */
     --map-backdrop: #08161D;
+    --shadow-pop: 0 12px 32px rgba(0,0,0,0.45), 0 0 0 1px rgba(0,0,0,0.25);
+    --shadow-ctl: 0 1px 4px rgba(0,0,0,0.35);
     /* Timeline canvas: JS reads these rather than hardcoding hex */
     --grid: rgba(234,243,241,0.07);
     --cursor-line: rgba(234,243,241,0.75);
@@ -134,6 +148,11 @@
     --sel-dim: rgba(3,10,16,0.55);      /* veil over unselected time */
     --sel-edge: #3FBFAD;                /* selection boundary lines */
     --marker-stroke: #030A10;
+
+    /* Shape and size. One height for every small control, two corner radii. */
+    --ctl-h: 28px;
+    --radius-sm: 6px;
+    --radius: 8px;
 
     /* Open Sans throughout. --font-display is kept as a separate token so
        headings/stats can be given their own face again later without
@@ -146,9 +165,9 @@
      enough contrast against pale surfaces. */
   html[data-theme="light"]{
     --bg: #EEF3F4;
-    --bg-deep: #E3EBEC;
     --panel: #FFFFFF;
     --panel-2: #F1F6F7;
+    --panel-glass: rgba(255,255,255,0.86);
     --line: rgba(8,26,34,0.12);
     --line-strong: rgba(8,26,34,0.22);
     --text: #0B1E26;
@@ -159,8 +178,12 @@
     --coral: #C43F26;
     --btn-hover: #12766A;
     --on-accent: #FFFFFF;
+    --accent-soft: rgba(23,138,121,0.10);
+    --accent-line: rgba(23,138,121,0.40);
     --track-gap: #93A7AC;
     --map-backdrop: #DCE6E8;
+    --shadow-pop: 0 12px 32px rgba(8,26,34,0.16), 0 0 0 1px rgba(8,26,34,0.06);
+    --shadow-ctl: 0 1px 3px rgba(8,26,34,0.14);
     --grid: rgba(8,26,34,0.09);
     --cursor-line: rgba(8,26,34,0.70);
     --thresh-line: rgba(8,26,34,0.35);
@@ -179,48 +202,103 @@
     background: var(--bg);
     color: var(--text);
     font-family: var(--font-body);
+    font-size: 13px;
     -webkit-font-smoothing: antialiased;
   }
+  body.busy{ cursor: progress; }
   ::selection{ background: var(--seafoam); color: var(--on-accent); }
+
+  /* Thin, quiet scrollbars wherever something scrolls. The WebKit rules
+     cover every webview the app runs in; the standard properties are only
+     a fallback, because where both are supported (current Chromium) the
+     standard ones win and bring back the arrow buttons. */
+  @supports not selector(::-webkit-scrollbar){
+    *{ scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+  }
+  ::-webkit-scrollbar{ width: 8px; height: 8px; }
+  ::-webkit-scrollbar-button{ display: none; }
+  ::-webkit-scrollbar-track{ background: transparent; }
+  ::-webkit-scrollbar-thumb{
+    background: var(--line-strong);
+    border-radius: 4px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
+  ::-webkit-scrollbar-thumb:hover{ background-color: var(--text-dim); }
+
+  /* Interactive things ease between states instead of snapping. */
+  button, .wave-item, .session-row, .dropzone{
+    transition: background-color .12s ease, color .12s ease,
+                border-color .12s ease, box-shadow .12s ease, opacity .12s ease;
+  }
+  /* Keyboard focus is always visible; mouse clicks don't draw a ring. */
+  :where(button, a[href], input, [role="button"], [tabindex]:not([tabindex="-1"])):focus-visible{
+    outline: 2px solid var(--seafoam);
+    outline-offset: 2px;
+  }
+  /* Inside clipped containers the ring has to sit on the inside. */
+  .cat-tab:focus-visible, .wave-item:focus-visible, .map-col button:focus-visible{
+    outline-offset: -2px;
+  }
+  .timeline:focus-visible{ outline: none; }
+  @media (prefers-reduced-motion: reduce){
+    *, *::before, *::after{ transition: none !important; animation: none !important; }
+  }
 
   .app{ height:100vh; display:flex; flex-direction:column; overflow:hidden; }
 
-  /* ---------- Header ---------- */
+  /* Small uppercase labels, shared by section titles and stat captions. */
+  .section-title{
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+  }
+  .section-unit{
+    margin-left: 6px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-dim);
+    opacity: 0.8;
+  }
+
+  /* ---------- Header ----------
+     Same surface as the sidebar and timeline, so the three frame the map as
+     one piece. */
   header{
     position: relative;
-    padding: 18px 28px 16px 18px;
+    padding: 11px 20px 11px 16px;
     border-bottom: 1px solid var(--line);
-    background: var(--bg);   /* flat - same colour as the rest of the app */
+    background: var(--panel);
     flex-shrink:0;
   }
-  /* Only the icon controls live here now; the stats sit further left. */
   .header-right{
     display:flex;
     align-items:center;
     gap: 8px;
     flex-shrink: 0;
   }
-  /* Square icon button, sized to sit level with the theme toggle. */
+  /* Square icon button (the theme switch). */
   .icon-btn{
     background: transparent;
     border: 1px solid var(--line-strong);
     color: var(--text-dim);
-    border-radius: 6px;
-    width: 31px;
-    height: 31px;
+    border-radius: var(--radius-sm);
+    width: 32px;
+    height: 32px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
     padding: 0;
   }
-  .icon-btn:hover{ background: var(--panel-2); color: var(--text); }
-  .icon-btn[aria-expanded="true"]{ background: var(--panel-2); color: var(--text); border-color: var(--seafoam); }
+  .icon-btn:hover{ background: var(--panel-2); color: var(--text); border-color: var(--accent-line); }
 
   .header-row{
     position:relative;
     display:flex;
-    align-items:flex-end;
+    align-items:center;
     justify-content:space-between;
     gap: 24px;
     flex-wrap: wrap;
@@ -232,293 +310,32 @@
   .brand{
     display:flex;
     align-items:center;
-    gap: 12px;
+    gap: 11px;
   }
   .brand-mark{
-    height: 52px;
+    height: 46px;
     width: auto;
     display:block;
     opacity: 0.92;
     filter: saturate(0.8);
     flex-shrink:0;
-    margin-left: -4px;   /* optical alignment: art has more visual air than the type */
+    margin-left: -3px;   /* optical alignment: art has more visual air than the type */
   }
   html[data-theme="light"] .brand-mark{ opacity: 0.95; filter: saturate(0.85); }
-  .brand-text{ min-width:0; }
+  /* Fixed width, so a long or short file name in the session button below
+     never moves the stats that sit to the right of it. */
+  .brand-text{ width: 240px; flex-shrink: 0; }
 
   .brand h1{
     font-family: var(--font-display);
     font-weight:700;
-    font-size: 27px;
+    font-size: 24px;
+    line-height: 1.1;
     margin:0;
     letter-spacing: -0.3px;
   }
-  .brand p{
-    margin: 4px 0 0;
-    color: var(--text-dim);
-    font-size: 13.5px;
-  }
-  /* Pushed up against the wordmark, with the icons taking the far right. */
-  .session-meta{
-    display:flex;
-    gap: 22px;
-    flex-wrap: wrap;
-    margin-left: 34px;
-    margin-right: auto;
-  }
-  .session-meta .stat{ min-width: 78px; }
-  .session-meta .stat .num{
-    font-family: var(--font-display);
-    font-weight: 600;
-    font-size: 22px;
-    letter-spacing: -0.2px;
-    font-variant-numeric: tabular-nums;
-    line-height:1;
-    color: var(--text);
-  }
-  .session-meta .stat .lbl{
-    display:block;
-    color: var(--text-dim);
-    font-size: 11.5px;
-    margin-top: 4px;
-  }
-
-  /* ---------- Segmented control ----------
-     A row of mutually exclusive buttons, e.g. the unit picker. */
-  .seg{
-    display:inline-flex;
-    border: 1px solid var(--line-strong);
-    border-radius: 6px;
-    overflow:hidden;
-  }
-  .seg button{
-    background: transparent;
-    color: var(--text-dim);
-    border:none;
-    padding: 4px 9px;
-    font-size: 12px;
-    font-family: var(--font-body);
-    cursor:pointer;
-    border-right: 1px solid var(--line-strong);
-  }
-  .seg button:last-child{ border-right:none; }
-  .seg button.active{ background: var(--ocean); color:#fff; }
-  .seg button:hover:not(.active){ background: var(--panel-2); color: var(--text); }
-
-  /* ---------- Empty state ---------- */
-  .empty-wrap{
-    flex:1;
-    display:flex;
-    align-items:center;
-    justify-content:center;
-    padding: 40px 20px;
-  }
-  .dropzone{
-    width: min(560px, 100%);
-    border: 1.5px dashed var(--line-strong);
-    border-radius: 10px;
-    padding: 44px 32px;
-    text-align:center;
-    background: var(--panel);
-    transition: border-color .15s, background .15s;
-  }
-  .dropzone.drag{ border-color: var(--seafoam); background: var(--panel-2); }
-  .dropzone h2{
-    font-family: var(--font-display);
-    font-weight: 600;
-    font-size: 20px;
-    margin: 0 0 6px;
-  }
-  .dropzone p{ color: var(--text-dim); font-size: 13.5px; margin: 0 0 22px; }
-  .dropzone .actions{ display:flex; gap:10px; justify-content:center; flex-wrap:wrap; }
-  .btn-primary{
-    background: var(--seafoam);
-    color: var(--on-accent);
-    border:none;
-    padding: 10px 18px;
-    border-radius: 6px;
-    font-size: 14px;
-    font-weight: 600;
-    cursor:pointer;
-    font-family: var(--font-body);
-  }
-  .btn-primary:hover{ background:var(--btn-hover); }
-  .error-msg{
-    margin-top: 16px;
-    color: var(--coral);
-    font-size: 13px;
-  }
-  #fileInput{ display:none; }
-
-  /* Load errors while tracks are open, floating over the top of the map so
-     nothing underneath is hidden or moved. */
-  .notice{
-    position: fixed;
-    top: 104px;
-    left: 50%;
-    transform: translateX(-50%);
-    z-index: 1000;
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    max-width: min(560px, calc(100vw - 32px));
-    padding: 9px 10px 9px 14px;
-    background: var(--panel-2);
-    border: 1px solid var(--coral);
-    border-radius: 8px;
-    box-shadow: 0 10px 28px rgba(0,0,0,0.4);
-    color: var(--text);
-    font-size: 13px;
-    line-height: 1.45;
-  }
-  .notice-close{
-    flex-shrink: 0;
-    border: none;
-    background: transparent;
-    color: var(--text-dim);
-    font-size: 17px;
-    line-height: 1;
-    padding: 0 2px;
-    cursor: pointer;
-  }
-  .notice-close:hover{ color: var(--coral); }
-
-  /* ---------- Session switcher ----------
-     Lives under the wordmark, where the filename already was. With one track
-     loaded it is just that name; with several it becomes a dropdown. */
-  .session-wrap{ position: relative; }
-  .session-btn{
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    margin: 4px 0 0;
-    padding: 2px 6px 2px 0;
-    background: transparent;
-    border: none;
-    border-radius: 5px;
-    color: var(--text-dim);
-    font-family: var(--font-body);
-    font-size: 13.5px;
-    text-align: left;
-    cursor: default;
-    max-width: 340px;
-  }
-  .session-btn #tagline{
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  /* Only interactive once a track is open. */
-  .session-btn.switchable{ cursor: pointer; padding-left: 6px; }
-  .session-btn.switchable:hover{ background: var(--panel-2); color: var(--text); }
-  .session-btn .caret{ font-size: 10px; flex-shrink: 0; }
-
-  .session-menu{
-    position: absolute;
-    top: calc(100% + 4px);
-    left: 0;
-    z-index: 900;
-    min-width: 280px;
-    max-width: 420px;
-    padding: 5px;
-    background: var(--panel-2);
-    border: 1px solid var(--line-strong);
-    border-radius: 8px;
-    box-shadow: 0 12px 30px rgba(0,0,0,0.45);
-    max-height: 320px;
-    overflow-y: auto;
-  }
-  .session-row{
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 6px 6px 9px;
-    border-radius: 6px;
-    cursor: pointer;
-    font-size: 13px;
-    color: var(--text-dim);
-  }
-  .session-row:hover{ background: var(--panel); color: var(--text); }
-  .session-row.active{ color: var(--text); box-shadow: inset 2px 0 0 var(--seafoam); }
-  .session-row .sr-name{
-    flex: 1;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  /* How many stretches this session is contributing to the map. */
-  .session-row .sr-pins{
-    background: var(--coral);
-    color: #fff;
-    border-radius: 9px;
-    font-size: 10px;
-    font-weight: 700;
-    padding: 1px 6px;
-    flex-shrink: 0;
-  }
-  .session-row .sr-close{
-    border: none;
-    background: transparent;
-    color: var(--text-dim);
-    font-size: 15px;
-    line-height: 1;
-    padding: 0 3px;
-    cursor: pointer;
-    flex-shrink: 0;
-    opacity: 0.6;
-  }
-  .session-row .sr-close:hover{ color: var(--coral); opacity: 1; }
-  .session-row.session-add{
-    margin-top: 4px;
-    padding-top: 7px;
-    border-top: 1px solid var(--line);
-    border-radius: 0 0 6px 6px;
-    color: var(--seafoam);
-  }
-
-  /* ---------- Main dashboard ----------
-     .dash is the flexible middle row (map + sidebar); the timeline below it
-     is fixed height. min-height:0 is required or the flex children refuse to
-     shrink and push the timeline off-screen. */
-  .dash{ flex:1; display:flex; min-height:0; }
-  .map-col{ flex: 1 1 62%; position: relative; min-width: 0; }
-
-  /* Tells you which buoy is next while placing. */
-  .gate-hint{
-    position: absolute;
-    top: 10px;
-    right: 10px;
-    z-index: 3;
-    max-width: 250px;
-    padding: 7px 11px;
-    background: var(--panel-2);
-    border: 1px solid var(--seafoam);
-    border-radius: 6px;
-    color: var(--text);
-    font-size: 12px;
-    line-height: 1.45;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.35);
-  }
-  .gate-hint b{ color: var(--seafoam); }
-  #map{ position:absolute; inset:0; background: var(--map-backdrop); }
-  /* Attribution must stay visible (CARTO/OpenStreetMap terms), but it can
-     be quiet about it. */
-  .maplibregl-ctrl-attrib{ font-size: 10px; }
-  /* Our own map buttons (light/dark map, gates). MapLibre sizes and styles
-     the buttons; this centres the icons and adds an "on" state. The extra
-     class in each selector outranks MapLibre's own button rules, whichever
-     stylesheet loads last. */
-  .maplibregl-ctrl.maplibregl-ctrl-group button.map-ctrl-btn{
-    display:flex; align-items:center; justify-content:center; color:#333;
-  }
-  .maplibregl-ctrl.maplibregl-ctrl-group button.map-ctrl-btn.active{
-    background-color: #3FBFAD; color: #04211D;
-  }
-  .maplibregl-ctrl.maplibregl-ctrl-group button.map-ctrl-btn.is-hidden{ display:none; }
-
   /* Credit riding alongside the wordmark. Small and dim enough to read as a
-     mark rather than as part of the title. Baseline-aligned to the cap
-     height rather than sitting on the wordmark's own baseline. */
+     mark rather than as part of the title. */
   .copyright{
     font-size: 8px;
     font-weight: 400;
@@ -530,25 +347,471 @@
     white-space: nowrap;
     user-select: none;
   }
-  .maplibregl-ctrl-attrib-inner{ opacity: 0.85; }
+
+  /* Pushed up against the wordmark, with the theme switch taking the far right. */
+  .session-meta{
+    display:flex;
+    gap: 26px;
+    flex-wrap: wrap;
+    margin-left: 30px;
+    margin-right: auto;
+  }
+  .session-meta .stat{ min-width: 72px; }
+  .session-meta .stat .num{
+    font-family: var(--font-display);
+    font-weight: 600;
+    font-size: 20px;
+    letter-spacing: -0.2px;
+    font-variant-numeric: tabular-nums;
+    line-height:1;
+    color: var(--text);
+  }
+  .session-meta .stat .lbl{
+    display:block;
+    margin-top: 6px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+  }
+
+  /* ---------- Session switcher ---------- */
+  .session-wrap{ position: relative; }
+  /* Fills the brand column, so its size never depends on the file name;
+     long names are cut short with an ellipsis. The negative margin cancels
+     the padding and border, so the text lines up under the wordmark
+     whether or not the box is showing. */
+  .session-btn{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: calc(100% + 9px);
+    height: var(--ctl-h);
+    margin: 2px 0 0 -9px;
+    padding: 0 7px 0 8px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    color: var(--text-dim);
+    font-family: var(--font-body);
+    font-size: 13px;
+    text-align: left;
+    cursor: default;
+  }
+  .session-btn #tagline{
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* Once a track is open it reads as a dropdown: plain text and a chevron
+     at rest, with the box only showing on hover or while open. */
+  .session-btn.switchable{
+    cursor: pointer;
+    color: var(--text);
+  }
+  .session-btn.switchable:hover{ background: var(--panel-2); }
+  .session-btn[aria-expanded="true"]{ border-color: var(--line-strong); background: var(--panel-2); }
+  .session-btn .caret{
+    flex-shrink: 0;
+    display: flex;
+    color: var(--text-dim);
+    transition: transform .15s ease, color .12s ease;
+  }
+  .session-btn.switchable:hover .caret,
+  .session-btn[aria-expanded="true"] .caret{ color: var(--text); }
+  .session-btn[aria-expanded="true"] .caret{ transform: rotate(180deg); }
+  /* The display:flex above outranks the plain .is-hidden utility, so the
+     hidden state needs its own rule here. */
+  .session-btn .caret.is-hidden{ display: none; }
+
+  /* Floating surfaces - menus, hints, notices - share one look. */
+  .session-menu, .gate-hint, .notice, .loading-pill{
+    background: var(--panel-2);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow-pop);
+    color: var(--text);
+  }
+  .session-menu{
+    position: absolute;
+    top: calc(100% + 6px);
+    left: -9px;                 /* lines up with the button's box */
+    z-index: 900;
+    min-width: 280px;
+    max-width: 420px;
+    padding: 4px;
+    max-height: 320px;
+    overflow-y: auto;
+  }
+  .session-row{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 30px;
+    padding: 4px 6px;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    font-size: 13px;
+    color: var(--text-dim);
+  }
+  .session-row:hover{ background: var(--panel); color: var(--text); }
+  /* The open track: a checkmark and a slightly heavier name. Every row
+     reserves the checkmark's space so the names stay lined up. */
+  .session-row.active{ color: var(--text); font-weight: 600; }
+  .session-row .sr-check{
+    width: 16px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--seafoam);
+  }
+  .session-row .sr-name{
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* How many stretches this session is contributing to the map. */
+  .session-row .sr-pins{
+    background: var(--accent-soft);
+    color: var(--seafoam);
+    border: 1px solid var(--accent-line);
+    border-radius: 9px;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    padding: 2px 6px;
+    flex-shrink: 0;
+  }
+  .session-row .sr-close{
+    border: none;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 16px;
+    line-height: 1;
+    width: 22px;
+    height: 22px;
+    border-radius: 4px;
+    padding: 0;
+    cursor: pointer;
+    flex-shrink: 0;
+    opacity: 0.55;
+  }
+  .session-row:hover .sr-close{ opacity: 0.85; }
+  .session-row .sr-close:hover{ color: var(--coral); opacity: 1; background: var(--panel-2); }
+  .session-row.session-add{
+    margin-top: 4px;
+    border-top: 1px solid var(--line);
+    border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+    color: var(--seafoam);
+    font-weight: 600;
+  }
+
+  /* ---------- Controls ---------- */
+  /* Segmented control: a row of mutually exclusive buttons (the units). */
+  .seg{
+    display:inline-flex;
+    gap: 2px;
+    height: var(--ctl-h);
+    padding: 2px;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+  }
+  .seg button{
+    padding: 0 9px;
+    background: transparent;
+    border: none;
+    border-radius: 4px;
+    color: var(--text-dim);
+    font-family: var(--font-body);
+    font-size: 12px;
+    font-weight: 500;
+    cursor:pointer;
+  }
+  .seg button:hover:not(.active){ color: var(--text); background: var(--line); }
+  .seg button.active{ background: var(--seafoam); color: var(--on-accent); font-weight: 600; }
+
+  /* On/off button with a switch-style dot, filled when on. */
+  .toggle-btn{
+    display:inline-flex;
+    align-items:center;
+    gap: 7px;
+    height: var(--ctl-h);
+    padding: 0 10px;
+    background: transparent;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm);
+    color: var(--text-dim);
+    font-family: var(--font-body);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .toggle-btn:hover{ background: var(--panel-2); color: var(--text); }
+  .toggle-btn::before{
+    content:"";
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    border: 1.5px solid currentColor;
+    transition: background-color .12s ease, border-color .12s ease;
+  }
+  .toggle-btn[aria-pressed="true"]{ color: var(--text); background: var(--accent-soft); border-color: var(--accent-line); }
+  .toggle-btn[aria-pressed="true"]::before{ background: var(--seafoam); border-color: var(--seafoam); }
+
+  .btn-primary{
+    height: 38px;
+    padding: 0 20px;
+    background: var(--seafoam);
+    color: var(--on-accent);
+    border:none;
+    border-radius: var(--radius);
+    font-size: 14px;
+    font-weight: 600;
+    cursor:pointer;
+    font-family: var(--font-body);
+    box-shadow: var(--shadow-ctl);
+  }
+  .btn-primary:hover{ background:var(--btn-hover); }
+  .btn-primary:disabled{ opacity: 0.6; cursor: progress; }
+
+  /* A small spinning ring for "working on it". */
+  .spinner{
+    width: 13px; height: 13px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    border: 2px solid var(--line-strong);
+    border-top-color: var(--seafoam);
+    animation: spin .7s linear infinite;
+  }
+  @keyframes spin{ to{ transform: rotate(360deg); } }
+
+  /* ---------- Empty state ---------- */
+  .empty-wrap{
+    flex:1;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    padding: 40px 20px;
+  }
+  .dropzone{
+    width: min(520px, 100%);
+    border: 1.5px dashed var(--line-strong);
+    border-radius: 14px;
+    padding: 38px 32px 30px;
+    text-align:center;
+    background: var(--panel);
+    cursor: pointer;
+  }
+  .dropzone:hover{ border-color: var(--accent-line); }
+  .dz-icon{
+    width: 52px; height: 52px;
+    margin: 0 auto 16px;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    border-radius: 50%;
+    background: var(--accent-soft);
+    color: var(--seafoam);
+  }
+  .dropzone h2{
+    font-family: var(--font-display);
+    font-weight: 600;
+    font-size: 20px;
+    margin: 0 0 6px;
+  }
+  .dropzone .dz-sub{ color: var(--text-dim); font-size: 13.5px; margin: 0 0 20px; }
+  .dropzone .actions{ display:flex; gap:10px; justify-content:center; flex-wrap:wrap; }
+  .dz-formats{
+    display:flex;
+    flex-wrap: wrap;
+    justify-content:center;
+    gap: 6px;
+    margin-top: 22px;
+  }
+  .dz-formats span{
+    padding: 2px 7px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    color: var(--text-dim);
+  }
+  .dz-status{
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    gap: 8px;
+    margin: 16px 0 0;
+    font-size: 13px;
+    color: var(--text-dim);
+  }
+  .dz-status.is-hidden{ display:none; }
+  .error-msg{
+    margin-top: 16px;
+    color: var(--coral);
+    font-size: 13px;
+  }
+  #fileInput{ display:none; }
+
+  /* Shown over everything while files are dragged over the window. */
+  .drop-overlay{
+    position: fixed;
+    inset: 0;
+    z-index: 2000;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    padding: 24px;
+    background: var(--panel-glass);
+    backdrop-filter: blur(3px);
+    pointer-events: none;           /* the window itself takes the drop */
+  }
+  .drop-overlay-card{
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    gap: 10px;
+    width: min(460px, 100%);
+    padding: 44px 32px;
+    border: 2px dashed var(--seafoam);
+    border-radius: 18px;
+    background: var(--panel);
+    box-shadow: var(--shadow-pop);
+    text-align:center;
+  }
+  .drop-overlay-card .dz-icon{ margin: 0 0 6px; }
+  .drop-overlay-card .title{ font-size: 18px; font-weight: 600; }
+  .drop-overlay-card .sub{ font-size: 12px; color: var(--text-dim); letter-spacing: 0.04em; }
+
+  /* ---------- Main dashboard ----------
+     .dash is the flexible middle row (map + sidebar); the timeline below it
+     is fixed height. min-height:0 is required or the flex children refuse to
+     shrink and push the timeline off-screen. */
+  .dash{ flex:1; display:flex; min-height:0; }
+  .map-col{ flex: 1 1 62%; position: relative; min-width: 0; }
+  #map{ position:absolute; inset:0; background: var(--map-backdrop); }
+
+  /* Notices, loading progress and the gate hint, stacked down from the top
+     of the map. Clear of the map buttons on the left; clicks pass through
+     the gaps to the map. */
+  .map-messages{
+    position: absolute;
+    top: 12px;
+    left: 56px;
+    right: 56px;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    pointer-events: none;
+  }
+  .map-messages > *{ pointer-events: auto; max-width: min(560px, 100%); }
+
+  /* Load errors while tracks are open, over the map so nothing underneath
+     is hidden or moved. */
+  .notice{
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 9px 8px 9px 14px;
+    border-left: 3px solid var(--coral);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .notice-close{
+    flex-shrink: 0;
+    width: 22px; height: 22px;
+    margin: -2px 0 0;
+    padding: 0;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 17px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .notice-close:hover{ color: var(--coral); background: var(--panel); }
+
+  /* Progress while a batch of files is read. */
+  .loading-pill{
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 14px 7px 11px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+  .loading-pill span{ overflow: hidden; text-overflow: ellipsis; }
+  .loading-pill.is-hidden{ display:none; }
+
+  /* Tells you which buoy is next while placing. */
+  .gate-hint{
+    max-width: 340px;
+    padding: 8px 12px;
+    border-left: 3px solid var(--seafoam);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .gate-hint b{ color: var(--seafoam); }
+
+  /* Map controls, themed to match the app instead of MapLibre's white
+     boxes. `.map-col` plus a doubled class keeps each selector ahead of
+     MapLibre's own rules whichever stylesheet loads last - the CDN
+     fallback loads after this one, so a tie would go to MapLibre. */
+  .map-col .maplibregl-ctrl.maplibregl-ctrl-group{
+    background: var(--panel);
+    border-radius: var(--radius-sm);
+    box-shadow: 0 0 0 1px var(--line-strong), var(--shadow-ctl);
+    overflow: hidden;
+  }
+  .map-col .maplibregl-ctrl-group button{ width: 30px; height: 30px; }
+  .map-col .maplibregl-ctrl-group button + button{ border-top: 1px solid var(--line); }
+  .map-col .maplibregl-ctrl-group button:not(:disabled):hover{ background-color: var(--panel-2); }
+  /* MapLibre's zoom icons are dark images; lighten them on dark surfaces. */
+  html:not([data-theme="light"]) .map-col .maplibregl-ctrl-icon,
+  html:not([data-theme="light"]) .map-col .maplibregl-ctrl-attrib-button{
+    filter: invert(1) brightness(0.9);
+  }
+  /* Our own map buttons draw their icons in currentColor. */
+  .map-col .maplibregl-ctrl-group button.map-ctrl-btn{
+    display:flex; align-items:center; justify-content:center; color: var(--text);
+  }
+  .map-col .maplibregl-ctrl-group button.map-ctrl-btn.active{
+    background-color: var(--seafoam); color: var(--on-accent);
+  }
+  .map-col .maplibregl-ctrl-group button.map-ctrl-btn.is-hidden{ display:none; }
+  /* Attribution must stay visible (CARTO/OpenStreetMap terms), but it can
+     be quiet about it. */
+  .map-col .maplibregl-ctrl.maplibregl-ctrl-attrib{
+    background: var(--panel-glass);
+    color: var(--text-dim);
+    font-size: 10px;
+  }
+  .map-col .maplibregl-ctrl-attrib a{ color: var(--text-dim); }
+  .map-col .maplibregl-ctrl-attrib a:hover{ color: var(--text); }
 
   /* ---------- Results sidebar ----------
-     One compact card: a strip of category tabs, each showing that
+     One edge-to-edge panel: a strip of category tabs, each showing that
      category's best, and the ranked results for the selected one as a
      dense table. Fixed width so the map gets everything else. */
   .side-col{
     flex: 0 0 300px;
     border-left: 1px solid var(--line);
-    background: var(--bg);
+    background: var(--panel);
     display:flex;
     flex-direction:column;
     min-height:0;
-    padding: 8px;
   }
   .side-box{
-    background: var(--panel);
-    border: 1px solid var(--line);
-    border-radius: 8px;
     overflow: hidden;
     display: flex;
     flex-direction: column;
@@ -570,8 +833,8 @@
     display:flex;
     flex-direction:column;
     align-items:center;
-    gap: 1px;
-    padding: 7px 2px 6px;
+    gap: 2px;
+    padding: 9px 2px 7px;
     background: transparent;
     border: none;
     border-bottom: 2px solid transparent;
@@ -581,37 +844,33 @@
     min-width: 0;
   }
   .cat-tab:hover{ background: var(--panel-2); color: var(--text); }
-  .cat-tab.active{ border-bottom-color: var(--seafoam); color: var(--text); }
+  .cat-tab.active{ border-bottom-color: var(--seafoam); color: var(--text); background: var(--accent-soft); }
   .cat-tab .cat{
-    font-size: 9.5px;
+    font-size: 10px;
+    font-weight: 600;
     text-transform: uppercase;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.05em;
     white-space: nowrap;
   }
   .cat-tab.active .cat{ color: var(--seafoam); }
   .cat-tab .val{
-    font-size: 12.5px;
+    font-size: 13px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     color: var(--text);
     line-height: 1.2;
   }
-  .best-empty{ padding: 10px 12px; font-size:12px; color: var(--text-dim); }
+  .best-empty{ padding: 12px; font-size:12px; color: var(--text-dim); }
 
   .results-head{
     flex-shrink:0;
     display:flex;
     align-items:baseline;
-    gap: 8px;
-    padding: 8px 12px 5px;
-    font-size: 12.5px;
-    font-weight: 600;
-    color: var(--text);
+    padding: 11px 12px 6px;
   }
   .results-head .results-hint{
     margin-left:auto;
-    font-size: 10.5px;
-    font-weight: 400;
+    font-size: 11px;
     color: var(--text-dim);
     white-space: nowrap;
   }
@@ -620,13 +879,8 @@
     overflow-y:auto;
     flex:1;
     min-height:0;
-    scrollbar-width: thin;
-    scrollbar-color: var(--line-strong) transparent;
+    padding-bottom: 4px;
   }
-  .wave-list::-webkit-scrollbar{ width: 8px; }
-  .wave-list::-webkit-scrollbar-track{ background: transparent; }
-  .wave-list::-webkit-scrollbar-thumb{ background: var(--line-strong); border-radius: 4px; }
-  .wave-list::-webkit-scrollbar-thumb:hover{ background: var(--ocean); }
 
   /* One result per row: rank, speed, clock time, duration. */
   .wave-item{
@@ -635,8 +889,9 @@
     grid-template-columns: 22px 1fr auto 46px;
     align-items:center;
     gap: 8px;
-    padding: 5px 12px;
-    font-size: 12.5px;
+    min-height: 28px;
+    padding: 4px 12px;
+    font-size: 13px;
     font-variant-numeric: tabular-nums;
     cursor:pointer;
   }
@@ -646,20 +901,22 @@
   .wave-item::before{
     content:"";
     position:absolute;
-    left:0; top:1px; bottom:1px;
+    left:0; top:2px; bottom:2px;
     width: var(--bar, 0%);
-    background: linear-gradient(90deg, rgba(229,83,60,0.16), rgba(229,83,60,0.01));
+    border-radius: 0 4px 4px 0;
+    background: linear-gradient(90deg, rgba(229,83,60,0.16), rgba(229,83,60,0.02));
     pointer-events:none;
   }
   .wave-item > *{ position: relative; }
   .wave-item:hover{ background: var(--panel-2); }
-  .wave-item.pulse{ background: var(--panel-2); box-shadow: inset 3px 0 0 var(--coral); }
+  /* Selected rows: the same accent the timeline uses for its selection. */
+  .wave-item.pulse{ background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--seafoam); }
   .wave-rank{ font-size: 11px; font-weight: 700; color: var(--text-dim); text-align: right; }
-  .wave-item.pulse .wave-rank{ color: var(--coral); }
+  .wave-item.pulse .wave-rank{ color: var(--seafoam); }
   .wave-speed{ font-weight: 600; color: var(--coral); }
   .wave-time{ color: var(--text-dim); }
   .wave-dur{ color: var(--text-dim); text-align: right; }
-  .no-waves{ padding: 12px; color: var(--text-dim); font-size: 12.5px; line-height:1.5; }
+  .no-waves{ padding: 12px; color: var(--text-dim); font-size: 13px; line-height:1.5; }
 
   /* Settings that change how every number above is shown, pinned to the
      bottom of the card. */
@@ -669,32 +926,9 @@
     align-items:center;
     justify-content:space-between;
     gap: 8px;
-    padding: 7px 10px;
+    padding: 9px 12px;
     border-top: 1px solid var(--line);
   }
-  .toggle-btn{
-    display:inline-flex;
-    align-items:center;
-    gap: 6px;
-    padding: 4px 9px;
-    background: transparent;
-    border: 1px solid var(--line-strong);
-    border-radius: 6px;
-    color: var(--text-dim);
-    font-family: var(--font-body);
-    font-size: 12px;
-    cursor: pointer;
-  }
-  .toggle-btn:hover{ background: var(--panel-2); color: var(--text); }
-  /* A small switch-style dot: filled when on. */
-  .toggle-btn::before{
-    content:"";
-    width: 8px; height: 8px;
-    border-radius: 50%;
-    border: 1.5px solid currentColor;
-  }
-  .toggle-btn[aria-pressed="true"]{ color: var(--text); border-color: var(--ocean); }
-  .toggle-btn[aria-pressed="true"]::before{ background: var(--seafoam); border-color: var(--seafoam); }
 
   /* ---------- Timeline ----------
      Fixed-height bottom strip. The canvas is absolutely positioned inside
@@ -705,72 +939,89 @@
     height: 172px;
     border-top: 1px solid var(--line);
     background: var(--panel);
-    padding: 10px 18px 8px;
+    padding: 9px 16px 8px 18px;
     display:flex;
     flex-direction:column;
     outline:none;
   }
-  .timeline:focus-within{ box-shadow: inset 0 1px 0 var(--seafoam); }
+  .timeline:focus-within{ box-shadow: inset 0 2px 0 var(--accent-line); }
+  /* One line, always. If this row wraps, the canvas below loses height and
+     the y-axis rescales - and the readout changes length as you scrub
+     ("run 9" -> "run 10", 9.8 -> 10.2 kn), so it would flicker between one
+     and two lines. When space runs out, the hint gives way first. */
   .tl-head{
-    display:flex; align-items:baseline; gap:14px; margin-bottom:6px; flex-wrap:wrap;
+    display:flex; align-items:center; gap:14px; margin-bottom:6px;
+    flex-wrap:nowrap; white-space:nowrap; min-width:0;
+    height: var(--ctl-h);   /* fixed, so the selection chip appearing can't nudge it */
   }
-  .tl-head h3{
-    font-family: var(--font-display); font-weight:600; font-size:13.5px; letter-spacing:0.02em; margin:0;
-  }
+  .tl-head h3{ margin:0; }
+  /* The unit the y-axis is in. A label, not a control, so no box around it. */
   .tl-unit{
+    margin-left: -8px;
     font-size: 11px;
     color: var(--text-dim);
-    border: 1px solid var(--line-strong);
-    border-radius: 4px;
-    padding: 2px 7px;
     white-space: nowrap;
   }
+  /* Fixed width: the text grows and shrinks as you scrub (speed digits,
+     "in run 9" vs "in run 10"), and anything after it in the row would
+     slide around with it. 15em fits "23:59:59 · 188.8 km/h · in run 99". */
   .tl-readout{
+    flex: 0 0 auto;
+    width: 15em;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-size: 12.5px;
     font-variant-numeric: tabular-nums;
     color: var(--text-dim);
   }
   .tl-readout b{ color: var(--coral); }
   .tl-readout .t{ color: var(--text); }
-  .tl-hint{ margin-left:auto; font-size: 11px; color: var(--text-dim); }
+  .tl-hint{
+    margin-left:auto; font-size: 11px; color: var(--text-dim); opacity: 0.85;
+    flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  }
 
   /* Selection chip: summary of the chosen time range, with a clear button. */
   .tl-sel{
     display:none;
     align-items:center;
-    gap: 8px;
+    gap: 6px;
+    height: var(--ctl-h);
     font-size: 12px;
     font-variant-numeric: tabular-nums;
     color: var(--text);
-    background: var(--panel-2);
-    border: 1px solid var(--line-strong);
-    border-radius: 5px;
-    padding: 3px 6px 3px 9px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-line);
+    border-radius: var(--radius-sm);
+    padding: 0 4px 0 10px;
   }
   .tl-sel.on{ display:inline-flex; }
   .tl-sel .sel-clear{
+    width: 20px; height: 20px;
+    padding: 0;
     border:none;
+    border-radius: 4px;
     background: transparent;
     color: var(--text-dim);
     cursor:pointer;
-    font-size: 14px;
+    font-size: 15px;
     line-height:1;
-    padding: 0 2px;
     font-family: var(--font-body);
   }
-  .tl-sel .sel-clear:hover{ color: var(--coral); }
-  .tl-zoom{ display:inline-flex; gap:4px; margin-left:10px; }
+  .tl-sel .sel-clear:hover{ color: var(--coral); background: var(--panel); }
+  .tl-zoom{ display:inline-flex; gap:4px; flex-shrink:0; }
   .tl-zoom button{
+    width: var(--ctl-h); height: var(--ctl-h);
+    padding: 0;
     background: transparent;
     border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm);
     color: var(--text-dim);
-    width: 22px; height: 22px;
-    border-radius: 4px;
-    font-size: 13px; line-height:1;
+    font-size: 15px; line-height:1;
     cursor:pointer;
     font-family: var(--font-body);
   }
-  .tl-zoom button:hover{ background: var(--panel-2); color: var(--text); }
+  .tl-zoom button:hover{ background: var(--panel-2); color: var(--text); border-color: var(--accent-line); }
   .tl-canvas-wrap{ flex:1; position:relative; min-height:0; }
   #timelineCanvas{
     position:absolute; inset:0;
@@ -784,7 +1035,7 @@
     .dash{ flex-direction: column; }
     .map-col{ height: 42vh; flex: none; }
     .side-col{ flex: 1 1 auto; border-left:none; border-top:1px solid var(--line); }
-    .session-meta{ gap:16px; }
+    .session-meta{ gap:18px; margin-left: 0; }
     .timeline{ height: 150px; }
     .tl-hint{ display:none; }
   }
@@ -815,7 +1066,12 @@
             <button class="session-btn" id="sessionBtn" type="button"
                     aria-expanded="false" aria-haspopup="true">
               <span id="tagline">Your GPS Tracker</span>
-              <span class="caret is-hidden" id="sessionCaret">&#9662;</span>
+              <span class="caret is-hidden" id="sessionCaret">
+                <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none"
+                     stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M6 9l6 6 6-6"/>
+                </svg>
+              </span>
             </button>
             <div class="session-menu is-hidden" id="sessionMenu"></div>
           </div>
@@ -837,13 +1093,25 @@
   </header>
 
   <div class="empty-wrap" id="emptyWrap">
+    <!-- The whole box opens the file picker; files can be dropped anywhere
+         on the window (see "Drop files anywhere" in the script). -->
     <div class="dropzone" id="dropzone">
-      <h2>Drop GPS tracks here</h2>
-      <p>Supported types: .gpx, .sbp, .sbn, .fit, .ubx, .oao, .gpy</p>
-      <div class="actions">
-        <button class="btn-primary" id="chooseFileBtn">Choose files</button>
+      <div class="dz-icon">
+        <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" fill="none"
+             stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 15V4M12 4 7.5 8.5M12 4l4.5 4.5"/>
+          <path d="M4 14.5v3.5A2 2 0 0 0 6 20h12a2 2 0 0 0 2-2v-3.5"/>
+        </svg>
       </div>
-      <input type="file" id="fileInput" multiple accept=".gpx,.sbp,.sbn,.fit,.ubx,.oao,.gpy,application/gpx+xml,text/xml,application/xml">
+      <h2>Drop GPS tracks here</h2>
+      <p class="dz-sub">or pick them from your computer</p>
+      <div class="actions">
+        <button class="btn-primary" id="chooseFileBtn" type="button">Choose files</button>
+      </div>
+      <!-- Filled from TRACK_FORMATS, so it can't drift from what's supported. -->
+      <div class="dz-formats" id="dzFormats"></div>
+      <p class="dz-status is-hidden" id="dropStatus"><span class="spinner"></span><span id="dropStatusText"></span></p>
+      <input type="file" id="fileInput" multiple>
       <div class="error-msg is-hidden" id="errorMsg"></div>
     </div>
   </div>
@@ -853,22 +1121,37 @@
   <div class="dash is-hidden" id="dash">
     <div class="map-col">
       <div id="map"></div>
-      <div class="gate-hint is-hidden" id="gateHint"></div>
+      <!-- Temporary messages, stacked at the top of the map so they can
+           never overlap each other. -->
+      <div class="map-messages">
+        <!-- Errors that happen while tracks are open; see showNotice(). -->
+        <div class="notice is-hidden" id="notice" role="alert">
+          <span id="noticeText"></span>
+          <button class="notice-close" id="noticeClose" type="button" title="Dismiss">&times;</button>
+        </div>
+        <!-- Progress while files are read; see setLoading(). -->
+        <div class="loading-pill is-hidden" id="loadingPill" role="status">
+          <span class="spinner"></span><span id="loadingText"></span>
+        </div>
+        <!-- Which buoy is next while placing gates. -->
+        <div class="gate-hint is-hidden" id="gateHint"></div>
+      </div>
     </div>
     <div class="side-col">
       <!-- Pick a category along the top; its ranked results fill the rest. -->
       <section class="side-box">
         <div class="cat-tabs" id="bestPanel"></div>
         <div class="results-head">
-          <span id="resultsTitle">Results</span>
+          <span class="section-title" id="resultsTitle">Results</span>
+          <span class="section-unit" id="resultsUnit"></span>
           <span class="results-hint">ctrl+click to compare</span>
         </div>
         <div class="wave-list" id="waveList"></div>
         <div class="side-settings">
           <div class="seg" id="unitSeg" title="Speed and distance units">
-            <button data-unit="knots" class="active">kn</button>
-            <button data-unit="kmh">km/h</button>
-            <button data-unit="mph">mph</button>
+            <button type="button" data-unit="knots" class="active">kn</button>
+            <button type="button" data-unit="kmh">km/h</button>
+            <button type="button" data-unit="mph">mph</button>
           </div>
           <button class="toggle-btn" id="interpBtn" type="button" aria-pressed="true"
                   title="Trim results to the exact distance, time or gate line instead of the nearest GPS fix">Interpolate</button>
@@ -883,18 +1166,19 @@
        no timestamps, where speed can't be derived. -->
   <div class="timeline is-hidden" id="timeline">
     <div class="tl-head">
-      <h3>Session timeline</h3>
+      <h3 class="section-title">Session timeline</h3>
       <span class="tl-unit" id="tlUnit"></span>
       <span class="tl-readout" id="tlReadout"></span>
       <span class="tl-sel" id="tlSel">
         <span id="tlSelText"></span>
-        <button class="sel-clear" id="tlSelClear" title="Clear selection (Esc)">&times;</button>
-      </span>
-      <span class="tl-zoom">
-        <button id="tlZoomOut" title="Zoom out (−)">&minus;</button>
-        <button id="tlZoomIn" title="Zoom in (+)">+</button>
+        <button class="sel-clear" id="tlSelClear" type="button" title="Clear selection (Esc)">&times;</button>
       </span>
       <span class="tl-hint">← → move &middot; shift = faster &middot; +/− zoom &middot; ctrl+drag = select &middot; ctrl+click to pin &amp; compare &middot; esc clears</span>
+      <!-- Last in the row, so nothing before it can push it around. -->
+      <span class="tl-zoom">
+        <button id="tlZoomOut" type="button" title="Zoom out (−)">&minus;</button>
+        <button id="tlZoomIn" type="button" title="Zoom in (+)">+</button>
+      </span>
     </div>
     <div class="tl-canvas-wrap">
       <canvas id="timelineCanvas"></canvas>
@@ -903,12 +1187,22 @@
 
 </div>
 
-<!-- Errors that happen while tracks are open; see showNotice(). -->
-<div class="notice is-hidden" id="notice" role="alert">
-  <span id="noticeText"></span>
-  <button class="notice-close" id="noticeClose" type="button" title="Dismiss">&times;</button>
+<!-- Shown while files are dragged over the window. -->
+<div class="drop-overlay is-hidden" id="dropOverlay" aria-hidden="true">
+  <div class="drop-overlay-card">
+    <div class="dz-icon">
+      <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" fill="none"
+           stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 15V4M12 4 7.5 8.5M12 4l4.5 4.5"/>
+        <path d="M4 14.5v3.5A2 2 0 0 0 6 20h12a2 2 0 0 0 2-2v-3.5"/>
+      </svg>
+    </div>
+    <div class="title">Drop to add tracks</div>
+    <div class="sub" id="dropOverlayFormats"></div>
+  </div>
 </div>
 
+<script src="parsers.js"></script>
 <script>
 (function(){
   "use strict";
@@ -999,9 +1293,14 @@
    *  that do it the other way. */
   let interpolate = true;
 
-  /** True when the loaded file supplies its own speed measurements, so the
-   *  app is using those rather than differencing positions. Set by
-   *  computeDerived and read by the distance categories. */
+  /** Map shows only the parts spent sailing: standing around, drifting and
+   *  the straight lines across recording pauses are hidden. Map only - the
+   *  stats, results and timeline always use the whole session. */
+  let movingOnly = false;
+
+  /** True when the active session's file supplies its own speed
+   *  measurements, so the app is using those rather than differencing
+   *  positions. Read by the distance categories. */
   let deviceSpeedInUse = false;
 
   /** Which point range the map view was last fitted to, as "from:to".
@@ -1091,551 +1390,16 @@
   }
 
   // ============================================================
-  // GPX PARSING
+  // FILE FORMATS
+  // Reading track files and splitting them into sessions lives in
+  // parsers.js, loaded just before this script, so it can also be tested
+  // on its own with Node - see tests/parsers.test.js.
   // ============================================================
-
-  /** Parse GPX text into bare track points.
-   *
-   *  Deliberately tolerant: falls back to <rtept> if there are no <trkpt>,
-   *  and drops points with unparseable coordinates rather than throwing.
-   *  Devices vary a lot here - some write <speed> per point (used when
-   *  present, see below), some omit <ele>, some omit <time> entirely.
-   *
-   *  @param {string} xmlText raw file contents
-   *  @returns {Array<{lat,lon,time,ele,deviceSpeed}>}
-   *  @throws if the XML is malformed or contains no usable points
-   */
-  function parseGPX(xmlText){
-    const doc = new DOMParser().parseFromString(xmlText, "application/xml");
-    if (doc.querySelector("parsererror")) throw new Error("This file doesn't look like valid GPX/XML.");
-    let pts = Array.from(doc.getElementsByTagName("trkpt"));
-    if (pts.length === 0) pts = Array.from(doc.getElementsByTagName("rtept"));
-    if (pts.length === 0) throw new Error("No track points found in this file.");
-    return pts.map(pt => {
-      const lat = parseFloat(pt.getAttribute("lat"));
-      const lon = parseFloat(pt.getAttribute("lon"));
-      const timeEl = pt.getElementsByTagName("time")[0];
-      const eleEl = pt.getElementsByTagName("ele")[0];
-
-      // Many speed-oriented trackers write a <speed> element: the receiver's
-      // own Doppler measurement, in metres per second. Where it exists it
-      // beats differencing positions, which measures the straight line
-      // between fixes and inherits the error in both of them. On a real
-      // session the two disagree by about 0.6 km/h at peak, with position
-      // maths reading low. Files without it fall back to derived speed.
-      const speedEl = pt.getElementsByTagName("speed")[0];
-      const devSpeed = speedEl ? parseFloat(speedEl.textContent) : NaN;
-
-      return {
-        lat, lon,
-        deviceSpeed: Number.isFinite(devSpeed) && devSpeed >= 0 ? devSpeed : undefined,
-        time: timeEl ? new Date(timeEl.textContent) : null,
-        ele: eleEl ? parseFloat(eleEl.textContent) : null
-      };
-    }).filter(p => Number.isFinite(p.lat) && Number.isFinite(p.lon));
-  }
-
-  /** Parse a Locosys .sbp log (GT-11, GT-31, GW-52, GW-60).
-   *
-   *  Layout per the SiRF Binary (Packed) documentation at
-   *  logiqx.github.io/gps-wizard/formats/sbp.html - "Geodetic Navigation
-   *  Data, Message ID 41", 32 bytes per record, all little-endian:
-   *
-   *      +0   uint8   HDOP, resolution 0.2
-   *      +1   uint8   number of satellites in fix
-   *      +2   uint16  UTC milliseconds
-   *      +4   uint32  UTC packed datetime (see below)
-   *      +8   uint32  satellite ID list
-   *      +12  int32   latitude,  1e-7 degrees
-   *      +16  int32   longitude, 1e-7 degrees
-   *      +20  int32   altitude above MSL, cm
-   *      +24  uint16  speed over ground, cm/s
-   *      +26  uint16  course over ground, 0.01 degrees
-   *      +28  int16   climb rate, cm/s
-   *      +30  uint8   speed dilution of precision, 0.01 m/s
-   *      +31  uint8   vertical SDOP, 0.01 m/s
-   *
-   *  The file is preceded by a 64-byte header carrying a SiRF frame with an
-   *  ASCII device string, e.g. "BHaacke,168600967,2,V1.2A0314B,2.0h,00".
-   *
-   *  PACKED DATETIME. A full UTC timestamp squeezed into 32 bits:
-   *
-   *      bits  0-5    seconds
-   *      bits  6-11   minutes
-   *      bits 12-16   hours
-   *      bits 17-21   day of month
-   *      bits 22-31   months since January 2000
-   *
-   *  The month field counts months rather than storing year and month
-   *  separately, so December leaves a remainder of zero and belongs to the
-   *  previous year - handled below.
-   *
-   *  SPEED. The device's own Doppler measurement is used rather than
-   *  differencing positions: at 5 Hz, position noise produces spikes of 50+
-   *  knots where the receiver correctly reports single figures.
-   *
-   *  @param {ArrayBuffer} buffer raw file bytes
-   *  @returns {Array<{lat,lon,ele,time,deviceSpeed}>}
-   */
-  function parseSBP(buffer){
-    const dv = new DataView(buffer);
-    const HEADER_BYTES = 0x40, REC = 32;
-    if (dv.byteLength < HEADER_BYTES + REC){
-      throw new Error("This .sbp file is too short to contain any track data.");
-    }
-
-    const pts = [];
-    for (let off = HEADER_BYTES; off + REC <= dv.byteLength; off += REC){
-      const lat = dv.getInt32(off + 12, true) / 1e7;
-      const lon = dv.getInt32(off + 16, true) / 1e7;
-      if (!isUsableFix(lat, lon)) continue;
-
-      const packed = dv.getUint32(off + 4, true);
-      const sec   =  packed        & 0x3F;
-      const mins  = (packed >>> 6) & 0x3F;
-      const hour  = (packed >>> 12) & 0x1F;
-      const day   = (packed >>> 17) & 0x1F;
-      const months = packed >>> 22;
-      let year  = 2000 + Math.floor(months / 12);
-      let month = months % 12;
-      if (month === 0){ month = 12; year -= 1; }
-
-      // Sub-second precision comes from the millisecond field; its whole
-      // seconds duplicate what the packed value already gives.
-      const subMs = dv.getUint16(off + 2, true) % 1000;
-
-      const t = Date.UTC(year, month - 1, day, hour, mins, sec, subMs);
-      if (!Number.isFinite(t)) continue;
-
-      pts.push({
-        lat, lon,
-        ele: dv.getInt32(off + 20, true) / 100,
-        time: new Date(t),
-        deviceSpeed: dv.getUint16(off + 24, true) / 100
-      });
-    }
-
-    return requirePoints(pts, "sbp");
-  }
-
-  // ------------------------------------------------------------
-  // Shared helpers for the binary formats below. The layouts all follow
-  // Logiqx's GPS Wizard readers: logiqx.github.io/gps-wizard
-  // ------------------------------------------------------------
-
-  /** False for records without a usable fix, so they can't drag the track
-   *  off to null island or off the edge of the world. */
-  function isUsableFix(lat, lon){
-    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
-    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return false;
-    return !(lat === 0 && lon === 0);
-  }
-
-  function requirePoints(pts, ext){
-    if (pts.length < 2) throw new Error(`No usable track points found in this .${ext} file.`);
-    return pts;
-  }
-
-  /** 8-bit Fletcher checksum, as used by UBX, OAO and GPY: returned as
-   *  (B << 8) | A to match how the files store it little-endian. `a` and `b`
-   *  carry on from bytes already summed, for checksums over a split range. */
-  function fletcher(bytes, from, to, a = 0, b = 0){
-    for (let i = from; i < to; i++){
-      a = (a + bytes[i]) & 0xFF;
-      b = (b + a) & 0xFF;
-    }
-    return (b << 8) | a;
-  }
-
-  /** Parse a Locosys .sbn log (GT-11, GT-31) - the unpacked sibling of .sbp.
-   *
-   *  The file is a stream of standard SiRF binary frames:
-   *
-   *      A0 A2 | length u16 | payload | checksum u16 | B0 B3
-   *
-   *  The first frame is a Locosys header with the device string; the ones
-   *  we want are message ID 41, "Geodetic Navigation Data", 91 bytes of
-   *  standard SiRF plus up to 6 Locosys extras. All fields are BIG-endian,
-   *  unlike .sbp. The length is sometimes written little-endian, which reads
-   *  as a value over 255 and is corrected by shifting it back down.
-   *
-   *  Payload offsets used:
-   *      +11  u16  UTC year          +23  i32  latitude,  1e-7 degrees
-   *      +13  u8   month             +27  i32  longitude, 1e-7 degrees
-   *      +14  u8   day               +35  i32  altitude above MSL, cm
-   *      +15  u8   hour              +40  u16  speed over ground, cm/s
-   *      +16  u8   minute
-   *      +17  u16  UTC milliseconds (whole seconds included)
-   *
-   *  @param {ArrayBuffer} buffer raw file bytes
-   */
-  function parseSBN(buffer){
-    const dv = new DataView(buffer);
-    const bytes = new Uint8Array(buffer);
-    const n = bytes.length;
-    const pts = [];
-
-    let off = 0;
-    while (off + 8 <= n){
-      // Resynchronise on the start token. Some GT-11 files end with a stray
-      // newline, and a damaged frame shouldn't lose the rest of the session.
-      if (bytes[off] !== 0xA0 || bytes[off + 1] !== 0xA2){ off++; continue; }
-
-      let len = dv.getUint16(off + 2, false);
-      if (len > 255) len >>= 8;
-      const body = off + 4, end = body + len;
-      if (end + 4 > n) break;
-      if (bytes[end + 2] !== 0xB0 || bytes[end + 3] !== 0xB3){ off++; continue; }
-
-      if (bytes[body] === 41 && len >= 91){
-        const lat = dv.getInt32(body + 23, false) / 1e7;
-        const lon = dv.getInt32(body + 27, false) / 1e7;
-        const year = dv.getUint16(body + 11, false);
-        const ms = dv.getUint16(body + 17, false);
-        const t = Date.UTC(year, bytes[body + 13] - 1, bytes[body + 14],
-                           bytes[body + 15], bytes[body + 16], 0, ms);
-        if (isUsableFix(lat, lon) && year > 0 && Number.isFinite(t)){
-          pts.push({
-            lat, lon,
-            ele: dv.getInt32(body + 35, false) / 100,
-            time: new Date(t),
-            deviceSpeed: dv.getUint16(body + 40, false) / 100
-          });
-        }
-      }
-      off = end + 4;
-    }
-    return requirePoints(pts, "sbn");
-  }
-
-  /** Parse a u-blox .ubx log (ESP-GPS and other u-blox based loggers).
-   *
-   *  A stream of UBX frames:
-   *
-   *      B5 62 | class u8 | id u8 | length u16 LE | payload | CK_A CK_B
-   *
-   *  Only NAV-PVT (class 0x01, id 0x07, 92+ byte payload) is read; loggers
-   *  interleave other messages, which are skipped. Checksums are verified so
-   *  a corrupt stretch resynchronises on the next real frame rather than
-   *  being misread as data.
-   *
-   *  NAV-PVT offsets (little-endian):
-   *      +4   u16  year     +16  i32  nano (can be negative)
-   *      +6   u8   month    +20  u8   fixType, 0 = no fix
-   *      +7   u8   day      +24  i32  longitude, 1e-7 degrees
-   *      +8   u8   hour     +28  i32  latitude,  1e-7 degrees
-   *      +9   u8   minute   +36  i32  height above MSL, mm
-   *      +10  u8   second   +60  i32  ground speed, mm/s
-   *
-   *  @param {ArrayBuffer} buffer raw file bytes
-   */
-  function parseUBX(buffer){
-    const dv = new DataView(buffer);
-    const bytes = new Uint8Array(buffer);
-    const n = bytes.length;
-    const pts = [];
-
-    let off = 0;
-    while (off + 8 <= n){
-      if (bytes[off] !== 0xB5 || bytes[off + 1] !== 0x62){ off++; continue; }
-      const len = dv.getUint16(off + 4, true);
-      const end = off + 6 + len;
-      if (end + 2 > n) break;
-      if (fletcher(bytes, off + 2, end) !== dv.getUint16(end, true)){ off++; continue; }
-
-      const p = off + 6;
-      if (bytes[off + 2] === 0x01 && bytes[off + 3] === 0x07 && len >= 92 && bytes[p + 20] !== 0){
-        const lat = dv.getInt32(p + 28, true) / 1e7;
-        const lon = dv.getInt32(p + 24, true) / 1e7;
-        const t = Date.UTC(dv.getUint16(p + 4, true), bytes[p + 6] - 1, bytes[p + 7],
-                           bytes[p + 8], bytes[p + 9], bytes[p + 10])
-                + Math.round(dv.getInt32(p + 16, true) / 1e6);
-        if (isUsableFix(lat, lon) && Number.isFinite(t)){
-          pts.push({
-            lat, lon,
-            ele: dv.getInt32(p + 36, true) / 1000,
-            time: new Date(t),
-            deviceSpeed: Math.max(0, dv.getInt32(p + 60, true)) / 1000
-          });
-        }
-      }
-      off = end + 2;
-    }
-    return requirePoints(pts, "ubx");
-  }
-
-  /** Parse an .oao "OnAndOn" log (Motion GPS, ESP-GPS).
-   *
-   *  A stream of frames, each starting with a u16 LE mode that fixes its
-   *  total length, then a u16 LE Fletcher checksum over mode + payload:
-   *
-   *      0x0AD0  512 bytes  header          0x0AD4/5  52 bytes  GNSS fix
-   *      0x0AD1   12 bytes                  0x7D5D     2 bytes  padding
-   *      0x0AD2/3 34 bytes
-   *
-   *  GNSS payload offsets (after mode + checksum, little-endian):
-   *      +0   i32  latitude,  1e-7 degrees    +12  u32  speed, mm/s
-   *      +4   i32  longitude, 1e-7 degrees    +20  u64  UTC time, ms since 1970
-   *      +8   i32  altitude above MSL, mm
-   *
-   *  @param {ArrayBuffer} buffer raw file bytes
-   */
-  function parseOAO(buffer){
-    const FRAME_BYTES = { 0x0AD0: 512, 0x0AD1: 12, 0x0AD2: 34, 0x0AD3: 34, 0x0AD4: 52, 0x0AD5: 52 };
-    const dv = new DataView(buffer);
-    const bytes = new Uint8Array(buffer);
-    const n = bytes.length;
-    const pts = [];
-
-    let off = 0;
-    while (off + 2 <= n){
-      const mode = dv.getUint16(off, true);
-      if (mode === 0x7D5D){ off += 2; continue; }
-      const size = FRAME_BYTES[mode];
-      if (!size){
-        // The frame lengths are implied by the mode, so an unknown one leaves
-        // no way to find the next frame. Keep what was read so far.
-        if (pts.length >= 2) break;
-        throw new Error("This .oao file contains data this app doesn't recognise.");
-      }
-      if (off + size > n) break;
-
-      if (mode === 0x0AD4 || mode === 0x0AD5){
-        // The checksum covers the mode and the payload, skipping itself.
-        const a = (bytes[off] + bytes[off + 1]) & 0xFF;
-        const b = (bytes[off] + a) & 0xFF;
-        const actual = fletcher(bytes, off + 4, off + size, a, b);
-        const expected = dv.getUint16(off + 2, true);
-        const p = off + 4;
-        const lat = dv.getInt32(p, true) / 1e7;
-        const lon = dv.getInt32(p + 4, true) / 1e7;
-        const t = Number(dv.getBigUint64(p + 20, true));
-        if (actual === expected && isUsableFix(lat, lon) && t > 0){
-          pts.push({
-            lat, lon,
-            ele: dv.getInt32(p + 8, true) / 1000,
-            time: new Date(t),
-            deviceSpeed: dv.getUint32(p + 12, true) / 1000
-          });
-        }
-      }
-      off += size;
-    }
-    return requirePoints(pts, "oao");
-  }
-
-  /** Parse a .gpy log - the compact format written by ESP-GPS loggers.
-   *
-   *  Records start with a type byte and a flags byte and end with a u16 LE
-   *  Fletcher checksum over everything before it:
-   *
-   *      0xE0  36 bytes  full fix, the reference for the deltas that follow
-   *      0xD0  20 bytes  compressed fix: small deltas from the last 0xE0
-   *      other           u16 LE total length at +2 (header etc., skipped)
-   *
-   *  0xE0 payload (+2 from record start, little-endian):
-   *      +0 u16 hdop   +2 u64 UTC ms   +10 u32 speed mm/s   +14 u32 speed error
-   *      +18 i32 latitude 1e-7   +22 i32 longitude 1e-7   +26 u32 course
-   *
-   *  0xD0 payload: i16 deltas at +2 time, +4 speed, +8 latitude, +10 longitude.
-   *  Deltas are always relative to the reference record, not to each other.
-   *
-   *  The format carries no altitude.
-   *
-   *  @param {ArrayBuffer} buffer raw file bytes
-   */
-  function parseGPY(buffer){
-    const dv = new DataView(buffer);
-    const bytes = new Uint8Array(buffer);
-    const n = bytes.length;
-    const pts = [];
-    let ref = null;
-
-    const push = (lat, lon, ms, speedMm) => {
-      if (!isUsableFix(lat, lon) || !(ms > 0)) return;
-      pts.push({ lat, lon, ele: null, time: new Date(ms), deviceSpeed: Math.max(0, speedMm) / 1000 });
-    };
-
-    let off = 0;
-    while (off + 4 <= n){
-      const type = bytes[off];
-      const size = type === 0xE0 ? 36
-                 : type === 0xD0 ? 20
-                 : dv.getUint16(off + 2, true);
-      if (size < 6 || off + size > n) break;
-
-      if (fletcher(bytes, off, off + size - 2) === dv.getUint16(off + size - 2, true)){
-        const p = off + 2;
-        if (type === 0xE0){
-          ref = {
-            ms:    Number(dv.getBigUint64(p + 2, true)),
-            speed: dv.getUint32(p + 10, true),
-            lat:   dv.getInt32(p + 18, true),
-            lon:   dv.getInt32(p + 22, true)
-          };
-          push(ref.lat / 1e7, ref.lon / 1e7, ref.ms, ref.speed);
-        } else if (type === 0xD0 && ref){
-          push((ref.lat + dv.getInt16(p + 8, true)) / 1e7,
-               (ref.lon + dv.getInt16(p + 10, true)) / 1e7,
-               ref.ms + dv.getInt16(p + 2, true),
-               ref.speed + dv.getInt16(p + 4, true));
-        }
-      }
-      off += size;
-    }
-    return requirePoints(pts, "gpy");
-  }
-
-  /** Parse a .fit activity (Garmin, COROS, Suunto and others).
-   *
-   *  FIT is self-describing: "definition" messages declare the layout of the
-   *  "data" messages that follow them. The outline:
-   *
-   *    File header  12 or 14 bytes; u32 LE data size at +4, ".FIT" at +8.
-   *                 Several FIT files can be chained in one, each followed
-   *                 by a 2-byte CRC.
-   *    Record header, one byte:
-   *      bit 7 set  compressed timestamp: bits 5-6 local type, bits 0-4 a
-   *                 5-bit rollover offset from the last full timestamp
-   *      bit 6 set  definition message (bit 5 = developer fields follow)
-   *      otherwise  data message; bits 0-3 local type
-   *    Definition   reserved, architecture (0 = LE, 1 = BE), u16 global
-   *                 message number, field count, then (number, size, base
-   *                 type) triples; developer fields add (number, size,
-   *                 index) triples.
-   *
-   *  Only "record" messages (global 20) are kept. Fields used:
-   *      253  u32  timestamp, seconds since 1989-12-31 UTC
-   *        0  i32  latitude,  semicircles
-   *        1  i32  longitude, semicircles
-   *        6  u16  speed, mm/s            73  u32  enhanced speed, mm/s
-   *        2  u16  altitude, (m+500)*5    78  u32  enhanced altitude
-   *  All-ones values mean "invalid" and are ignored.
-   *
-   *  @param {ArrayBuffer} buffer raw file bytes
-   */
-  function parseFIT(buffer){
-    const FIT_EPOCH_MS = Date.UTC(1989, 11, 31);
-    const SEMICIRCLE_DEG = 180 / 2 ** 31;
-    const RECORD = 20;
-    const dv = new DataView(buffer);
-    const n = dv.byteLength;
-    const pts = [];
-
-    let fileOff = 0;
-    while (fileOff + 12 <= n){
-      const headerSize = dv.getUint8(fileOff);
-      const magic = String.fromCharCode(...new Uint8Array(buffer, fileOff + 8, 4));
-      if (headerSize < 12 || magic !== ".FIT"){
-        if (fileOff === 0) throw new Error("This file doesn't look like a valid FIT file.");
-        break;
-      }
-      const end = Math.min(n, fileOff + headerSize + dv.getUint32(fileOff + 4, true));
-      const defs = [];
-      let lastTs = null;
-      let off = fileOff + headerSize;
-
-      while (off < end){
-        const header = dv.getUint8(off++);
-
-        if (header & 0x40 && !(header & 0x80)){
-          // Definition message
-          const little = dv.getUint8(off + 1) === 0;
-          const global = dv.getUint16(off + 2, little);
-          const count = dv.getUint8(off + 4);
-          off += 5;
-          const fields = [];
-          let size = 0;
-          for (let i = 0; i < count; i++, off += 3){
-            fields.push({ num: dv.getUint8(off), size: dv.getUint8(off + 1), at: size });
-            size += dv.getUint8(off + 1);
-          }
-          if (header & 0x20){
-            const devCount = dv.getUint8(off++);
-            for (let i = 0; i < devCount; i++, off += 3) size += dv.getUint8(off + 1);
-          }
-          defs[header & 0x0F] = { little, global, fields, size };
-          continue;
-        }
-
-        // Data message, with either a normal or a compressed-timestamp header
-        const compressed = (header & 0x80) !== 0;
-        const def = defs[compressed ? (header >> 5) & 0x03 : header & 0x0F];
-        if (!def) throw new Error("This FIT file is damaged: data arrived before its definition.");
-        if (off + def.size > end) break;
-
-        let ts = null, lat = null, lon = null, speed = null, ele = null;
-        for (const f of def.fields){
-          const at = off + f.at;
-          if (f.num === 253 && f.size === 4){
-            const v = dv.getUint32(at, def.little);
-            if (v !== 0xFFFFFFFF) ts = v;
-          }
-          if (def.global !== RECORD) continue;
-          if ((f.num === 0 || f.num === 1) && f.size === 4){
-            const v = dv.getInt32(at, def.little);
-            if (v !== 0x7FFFFFFF){ if (f.num === 0) lat = v * SEMICIRCLE_DEG; else lon = v * SEMICIRCLE_DEG; }
-          } else if (f.num === 73 && f.size === 4){
-            const v = dv.getUint32(at, def.little);
-            if (v !== 0xFFFFFFFF) speed = v / 1000;
-          } else if (f.num === 6 && f.size === 2 && speed === null){
-            const v = dv.getUint16(at, def.little);
-            if (v !== 0xFFFF) speed = v / 1000;
-          } else if (f.num === 78 && f.size === 4){
-            const v = dv.getUint32(at, def.little);
-            if (v !== 0xFFFFFFFF) ele = v / 5 - 500;
-          } else if (f.num === 2 && f.size === 2 && ele === null){
-            const v = dv.getUint16(at, def.little);
-            if (v !== 0xFFFF) ele = v / 5 - 500;
-          }
-        }
-        off += def.size;
-
-        if (compressed && lastTs !== null){
-          const offset = header & 0x1F;
-          ts = lastTs + ((offset - (lastTs & 0x1F)) & 0x1F);
-        }
-        if (ts !== null) lastTs = ts;
-
-        if (def.global === RECORD && ts !== null && isUsableFix(lat, lon)){
-          pts.push({
-            lat, lon, ele,
-            time: new Date(FIT_EPOCH_MS + ts * 1000),
-            deviceSpeed: speed === null ? undefined : speed
-          });
-        }
-      }
-      fileOff = end + 2;   // skip the file CRC
-    }
-    return requirePoints(pts, "fit");
-  }
-
-  /** Every supported track format, keyed by file extension. Text formats
-   *  are read as strings, binary ones as an ArrayBuffer. */
-  const TRACK_FORMATS = {
-    gpx: { binary: false, parse: parseGPX },
-    sbp: { binary: true,  parse: parseSBP },
-    sbn: { binary: true,  parse: parseSBN },
-    fit: { binary: true,  parse: parseFIT },
-    ubx: { binary: true,  parse: parseUBX },
-    oao: { binary: true,  parse: parseOAO },
-    gpy: { binary: true,  parse: parseGPY }
-  };
-  const TRACK_EXT_RE = new RegExp(`\\.(${Object.keys(TRACK_FORMATS).join("|")})$`, "i");
-
-  /** ".sbn, .sbp, ..." for messages and the file picker. */
-  function supportedExtensions(){
-    return Object.keys(TRACK_FORMATS).map(ext => "." + ext).join(", ");
-  }
-
-  /** The format key for a file name, or null if it isn't one we read. */
-  function trackFormat(fileName){
-    const m = TRACK_EXT_RE.exec(fileName || "");
-    return m ? m[1].toLowerCase() : null;
-  }
+  const { TRACK_FORMATS, TRACK_EXT_RE, trackFormat, supportedExtensions,
+          splitSessions } = window.GPSFlowParsers;
 
   /** Annotate points in place with distance, delta-time, speed and elapsed
-   *  time, and set the module-level `hasTime` and `deviceSpeedInUse` flags.
+   *  time.
    *
    *  Speed is the device's own measurement where the file carries one, and
    *  is otherwise derived from consecutive positions.
@@ -1648,16 +1412,16 @@
    *  from stats and drawn as a faint line on the map instead.
    *
    *  @param {Array} pts from any parser in TRACK_FORMATS
-   *  @returns {Array} the same array, mutated
+   *  @returns {{hasTime:boolean, deviceSpeedInUse:boolean}} whether every
+   *           point is timestamped, and whether speed is the device's own.
+   *           Kept with the session so the distance categories integrate
+   *           the same source instead of re-deciding from a single sample.
    */
   function computeDerived(pts){
-    hasTime = pts.every(p => p.time instanceof Date && !isNaN(p.time));
-    // The binary formats, and some GPX files, carry the device's own Doppler speed,
-    // which beats differencing positions - see parseSBP for why it matters.
-    // Remembered so the distance categories can integrate the same source
-    // instead of re-deciding from a single sample.
+    const hasTime = pts.every(p => p.time instanceof Date && !isNaN(p.time));
+    // The binary formats, and some GPX files, carry the device's own Doppler
+    // speed, which beats differencing positions - see parseSBP in parsers.js.
     const useDeviceSpeed = pts.some(p => typeof p.deviceSpeed === "number");
-    deviceSpeedInUse = useDeviceSpeed;
     const t0 = hasTime ? pts[0].time.getTime() : 0;
 
     pts[0].speed = useDeviceSpeed ? (pts[0].deviceSpeed || 0) : 0;
@@ -1692,7 +1456,7 @@
 
       p1.t = hasTime ? (p1.time.getTime()-t0)/1000 : i;
     }
-    return pts;
+    return { hasTime, deviceSpeedInUse: useDeviceSpeed };
   }
 
   // ============================================================
@@ -1977,8 +1741,7 @@
       fadeDuration: 0
     });
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-left");
-    map.addControl(basemapToggleControl(), "top-left");
-    map.addControl(gatesControl(), "top-left");
+    map.addControl(mapToolsControl(), "top-left");
     map.touchZoomRotate.disableRotation();
 
     wireSmoothZoom();
@@ -2089,6 +1852,12 @@
   const ICON_FLAG = `<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"
     fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round">
     <path d="M6 21V4M6 4l11 3-11 3"/><circle cx="18" cy="19" r="2"/></svg>`;
+  const ICON_CHECK = `<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"
+    fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
+  const ICON_FILTER = `<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"
+    fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round">
+    <path d="M4 5h16l-6.2 7.4V19l-3.6-1.8v-4.8Z"/></svg>`;
   const ICON_CLOSE = `<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"
     fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
     <path d="M6 6l12 12M18 6 6 18"/></svg>`;
@@ -2119,40 +1888,65 @@
     return btn;
   }
 
-  /** Flips the basemap between light and dark. */
-  function basemapToggleControl(){
+  /** Our buttons, as one stack under the zoom buttons: map theme and
+   *  "moving only" (how the map looks), then the gates (a tool). */
+  function mapToolsControl(){
     return mapControl(container => {
-      const btn = mapButton(null, "", "");
-      const sync = () => {
-        const dark = basemapMode === "dark";
-        btn.innerHTML = dark ? ICON_SUN : ICON_MOON;
-        btn.title = dark ? "Light map" : "Dark map";
-        btn.setAttribute("aria-label", btn.title);
-      };
-      btn.addEventListener("click", () => {
-        basemapMode = basemapMode === "dark" ? "light" : "dark";
-        sync();
-        setBasemapStyle();
-        saveSettings();
-      });
-      sync();
-      container.appendChild(btn);
+      addBasemapButton(container);
+      addMovingOnlyButton(container);
+      addGateButtons(container);
     });
   }
 
-  /** Place gates, and remove them again once any buoys are down. */
-  function gatesControl(){
-    return mapControl(container => {
-      const place = mapButton("gatesBtn", ICON_FLAG, "Place gates");
-      const clear = mapButton("gatesClear", ICON_CLOSE, "Remove gates");
-      clear.classList.add("is-hidden");
-      place.addEventListener("click", () => {
-        if (!points.length) return;          // nothing to measure against yet
-        setGateMode(!placingGates);
-      });
-      clear.addEventListener("click", clearGates);
-      container.append(place, clear);
+  /** Flips the basemap between light and dark. */
+  function addBasemapButton(container){
+    const btn = mapButton(null, "", "");
+    const sync = () => {
+      const dark = basemapMode === "dark";
+      btn.innerHTML = dark ? ICON_SUN : ICON_MOON;
+      btn.title = dark ? "Light map" : "Dark map";
+      btn.setAttribute("aria-label", btn.title);
+    };
+    btn.addEventListener("click", () => {
+      basemapMode = basemapMode === "dark" ? "light" : "dark";
+      sync();
+      setBasemapStyle();
+      saveSettings();
     });
+    sync();
+    container.appendChild(btn);
+  }
+
+  /** Toggle "moving only" on the map. */
+  function addMovingOnlyButton(container){
+    const btn = mapButton("movingBtn", ICON_FILTER, "");
+    const sync = () => {
+      btn.classList.toggle("active", movingOnly);
+      btn.title = movingOnly ? "Show the whole track" : "Hide standing still and slow drifting";
+      btn.setAttribute("aria-label", btn.title);
+      btn.setAttribute("aria-pressed", movingOnly ? "true" : "false");
+    };
+    btn.addEventListener("click", () => {
+      movingOnly = !movingOnly;
+      sync();
+      saveSettings();
+      drawSelectionOnMap();
+    });
+    sync();
+    container.appendChild(btn);
+  }
+
+  /** Place gates, and remove them again once any buoys are down. */
+  function addGateButtons(container){
+    const place = mapButton("gatesBtn", ICON_FLAG, "Place gates");
+    const clear = mapButton("gatesClear", ICON_CLOSE, "Remove gates");
+    clear.classList.add("is-hidden");
+    place.addEventListener("click", () => {
+      if (!points.length) return;          // nothing to measure against yet
+      setGateMode(!placingGates);
+    });
+    clear.addEventListener("click", clearGates);
+    container.append(place, clear);
   }
 
   /** Point the map at a different basemap style, keeping the current view. */
@@ -2300,6 +2094,84 @@
     }
   }
 
+  // ---- "Moving only" ----
+  // GPS watches record a lot of standing still - on the beach, waiting for
+  // a gust, resting on the board - and a fix that is not moving wanders by
+  // a few metres, which draws as a tangle. They also pause recording and
+  // resume elsewhere, drawn as a straight line. With the filter on, the map
+  // keeps only what was actually sailed.
+
+  const MOVING_MIN_MS   = 5 / UNIT_FACTOR.knots;   // below 5 kn counts as not moving
+  const MOVING_BRIDGE_S = 10;   // slower moments shorter than this stay, e.g. a gybe
+  const MOVING_MIN_S    = 5;    // faster bursts shorter than this are GPS noise
+
+  /** Per point: 1 if the segment ending at that point was sailed.
+   *  Worked out once per session and kept on it. */
+  function movingMask(S){
+    if (S.movingMask) return S.movingMask;
+    const pts = S.points, n = pts.length;
+    const m = new Uint8Array(n);
+    for (let i = 1; i < n; i++){
+      const p = pts[i];
+      m[i] = !p.isGap && p.validSeg && p.speed >= MOVING_MIN_MS ? 1 : 0;
+    }
+
+    // Flip every stretch of `value` shorter than `maxSec` that `ok` allows.
+    const flipShort = (value, maxSec, ok) => {
+      for (let i = 1; i < n; ){
+        if (m[i] !== value){ i++; continue; }
+        let j = i;
+        while (j + 1 < n && m[j + 1] === value) j++;
+        if (pts[j].t - pts[i - 1].t < maxSec && ok(i, j)){
+          for (let k = i; k <= j; k++) m[k] = 1 - value;
+        }
+        i = j + 1;
+      }
+    };
+    // Noise first, so scattered spikes while standing can't be bridged into
+    // something that looks like sailing...
+    flipShort(1, MOVING_MIN_S, () => true);
+    // ...then close short slow moments between two sailed stretches, as long
+    // as recording didn't stop in between.
+    flipShort(0, MOVING_BRIDGE_S, (i, j) => {
+      if (m[i - 1] !== 1 || j + 1 >= n || m[j + 1] !== 1) return false;
+      for (let k = i; k <= j; k++) if (pts[k].isGap) return false;
+      return true;
+    });
+    return S.movingMask = m;
+  }
+
+  /** Cut a stretch down to the pieces of it that were sailed. The first and
+   *  last pieces keep the entry and exit dots and the stretch's exact
+   *  interpolated ends where they reach them. */
+  function sailedPieces(sp){
+    const S = sessions[sp.s];
+    if (!S || !S.hasTime) return [sp];
+    const m = movingMask(S);
+    const pieces = [];
+    for (let i = sp.from + 1; i <= sp.to; ){
+      if (!m[i]){ i++; continue; }
+      const from = i - 1;                 // the segment ending at i starts here
+      while (i <= sp.to && m[i]) i++;
+      pieces.push({ s: sp.s, from, to: i - 1, head: false, tail: false });
+    }
+    if (!pieces.length) return [];
+    const first = pieces[0], last = pieces[pieces.length - 1];
+    first.head = true;
+    last.tail = true;
+    if (first.from === sp.from) first.startT = sp.startT;
+    if (last.to === sp.to) last.endT = sp.endT;
+    return pieces;
+  }
+
+  /** Whether point i is on a drawn part of the active session's whole
+   *  track (selected stretches are always drawn in full). */
+  function isDrawnPoint(i){
+    if (!movingOnly || !hasTime) return true;
+    const m = movingMask(sessions[activeSession]);
+    return m[i] === 1 || m[i + 1] === 1;
+  }
+
   /** Build the track, endpoints and run pins as GeoJSON and hand them over.
    *
    *  Band merging keeps the feature count in the dozens rather than the
@@ -2328,9 +2200,15 @@
     const activeHasSelection = ranges.some(r => r.s === activeSession);
     const spans = activeHasSelection
       ? ranges
-      : ranges.concat([{ s: activeSession, from: 0, to: points.length - 1 }]);
+      : ranges.concat([{ s: activeSession, from: 0, to: points.length - 1, whole: true }]);
+    // What is actually drawn. With "moving only" on, the whole-session track
+    // is cut down to its sailed pieces; stretches you selected yourself are
+    // always shown complete.
+    const drawSpans = movingOnly
+      ? spans.flatMap(sp => sp.whole ? sailedPieces(sp) : [sp])
+      : spans;
 
-    const drawn = spans.reduce((n, sp) => n + (sp.to - sp.from), 0);
+    const drawn = drawSpans.reduce((n, sp) => n + (sp.to - sp.from), 0);
     const stride = Math.max(1, Math.ceil(drawn / MAX_MAP_SEGMENTS));
 
     const features = [], endFeatures = [];
@@ -2361,7 +2239,7 @@
       });
     };
 
-    spans.forEach(({ s: sIdx, from, to, startT, endT }) => {
+    drawSpans.forEach(({ s: sIdx, from, to, startT, endT, head: isHead, tail: isTail }) => {
       const pts = (sessions[sIdx] || {}).points;
       if (!pts) return;
 
@@ -2431,20 +2309,22 @@
       currentPath = [];
 
       // Entry and exit dots, on the real ends rather than the nearest samples.
-      const head = verts[0].c, tail = verts[verts.length - 1].c;
-      endFeatures.push(
-        { type:"Feature", properties:{ color: themeColor("--sand") },
-          geometry:{ type:"Point", coordinates: head } },
-        { type:"Feature", properties:{ color: themeColor("--text") },
-          geometry:{ type:"Point", coordinates: tail } }
-      );
+      // Pieces cut out by "moving only" only get them at the outer ends.
+      if (isHead !== false){
+        endFeatures.push({ type:"Feature", properties:{ color: themeColor("--sand") },
+                           geometry:{ type:"Point", coordinates: verts[0].c } });
+      }
+      if (isTail !== false){
+        endFeatures.push({ type:"Feature", properties:{ color: themeColor("--text") },
+                           geometry:{ type:"Point", coordinates: verts[verts.length - 1].c } });
+      }
     });
 
     map.getSource("track").setData({ type: "FeatureCollection", features });
     map.getSource("ends").setData({ type: "FeatureCollection", features: endFeatures });
 
     // ---- run pins, only for the active session and only where drawn ----
-    const activeSpans = spans.filter(sp => sp.s === activeSession);
+    const activeSpans = drawSpans.filter(sp => sp.s === activeSession);
     const inSpan = (i) => activeSpans.some(sp => i >= sp.from && i <= sp.to);
     const runFeatures = [];
     waves.forEach((w, idx) => {
@@ -2458,6 +2338,8 @@
     map.getSource("runs").setData({ type:"FeatureCollection", features: runFeatures });
 
     // ---- fit, but only when what is shown has actually changed ----
+    // Keyed on the stretches, not the drawn pieces, so switching "moving
+    // only" on or off doesn't move the map.
     const fitKey = spans.map(sp => `${sp.s}:${sp.from}-${sp.to}`).join(",");
     if (fitKey !== lastFitKey && isFinite(minLng)){
       if (minLng !== maxLng || minLat !== maxLat){
@@ -2516,10 +2398,12 @@
   function renderWaveList(){
     const el = document.getElementById("waveList");
     const title = document.getElementById("resultsTitle");
+    const unitEl = document.getElementById("resultsUnit");
     el.innerHTML = "";
 
     if (!hasTime){
       title.textContent = "Results";
+      unitEl.textContent = "";
       el.innerHTML = `<div class="no-waves">This file has no timestamps, so speed can't be calculated — the route is shown on the map only.</div>`;
       return;
     }
@@ -2531,7 +2415,8 @@
       : cat ? (cat.type === "instant" ? "Fastest runs" : "Best " + cat.label)
       : "Results";
     // The unit lives in the heading so each row only needs the number.
-    title.textContent = `${heading} (${UNIT_LABEL[unit]})`;
+    title.textContent = heading;
+    unitEl.textContent = UNIT_LABEL[unit];
 
     if (!rows.length){
       el.innerHTML = `<div class="no-waves">Nothing to show for this category in this session.</div>`;
@@ -2539,11 +2424,17 @@
     }
 
     currentResults = rows;
-    const top = rows[0].speed || 1;
+    // Bars span this list's own range, fastest to slowest shown, so they
+    // show how the entries compare - measured from zero they would all sit
+    // near full length, since a top ten is usually within a few knots.
+    const speeds = rows.map(r => r.speed);
+    const top = Math.max(...speeds), low = Math.min(...speeds);
 
     rows.forEach((r, idx) => {
       const div = document.createElement("div");
       div.className = "wave-item";
+      div.tabIndex = 0;
+      div.setAttribute("role", "button");
       const secs = (r.endT - r.startT);
       div.innerHTML =
         `<span class="wave-rank">${idx+1}</span>` +
@@ -2551,13 +2442,16 @@
         `<span class="wave-time">${fmtWall(r.startT, true)}</span>` +
         `<span class="wave-dur">${secs > 0 ? secs.toFixed(1) + "s" : ""}</span>`;
 
-      // Bar length is relative to the best result in this list, so the shape
-      // of the session is visible at a glance. Scaled from 35% so slower
-      // entries still register as bars rather than slivers.
-      const frac = Math.max(0, Math.min(1, r.speed / top));
-      div.style.setProperty("--bar", (35 + frac * 65).toFixed(1) + "%");
+      // From 25% so the slowest entry still registers as a bar.
+      const frac = top > low ? (r.speed - low) / (top - low) : 1;
+      div.style.setProperty("--bar", (25 + frac * 75).toFixed(1) + "%");
 
       div.addEventListener("click", (e) => focusResult(idx, e.ctrlKey || e.metaKey || e.shiftKey));
+      div.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        focusResult(idx, e.ctrlKey || e.metaKey || e.shiftKey);
+      });
       el.appendChild(div);
     });
 
@@ -2734,26 +2628,39 @@
     updateGateUI();
   }
 
+  /** Pending auto-hide of the "both gates set" message, so anything that
+   *  replaces the message can cancel it first. */
+  let gateHintTimer = null;
+
+  /** Placement instructions while placing; nothing otherwise. */
   function updateGateUI(){
     const hint  = document.getElementById("gateHint");
     const clear = document.getElementById("gatesClear");
     if (clear) clear.classList.toggle("is-hidden", gateBuoys.length === 0);
+    clearTimeout(gateHintTimer);
 
-    if (placingGates && !gatesComplete()){
+    if (placingGates){
+      // With both gates already down, the next click starts a fresh pair.
+      const next = gatesComplete() ? GATE_LABELS[0] : GATE_LABELS[gateBuoys.length];
       hint.classList.remove("is-hidden");
-      const next = GATE_LABELS[gateBuoys.length];
-      hint.innerHTML = `Click the map to place buoy <b>${next}</b>.<br>` +
-                       `A1-A2 is the start gate, B1-B2 the finish. Runs are counted A to B.`;
-    } else if (placingGates && gatesComplete()){
-      const n = gateRuns().length;
-      hint.classList.remove("is-hidden");
-      hint.innerHTML = n
-        ? `Both gates set. <b>${n}</b> run${n === 1 ? "" : "s"} from A to B &mdash; see the Gates category.`
-        : `Both gates set, but the track never runs from A to B. Try moving them.`;
-      setTimeout(() => hint.classList.add("is-hidden"), 4000);
+      hint.innerHTML = `Click the map to place buoy <b>${next}</b>` +
+                       (gatesComplete() ? " &mdash; this replaces the current gates." : ".") +
+                       `<br>A1-A2 is the start gate, B1-B2 the finish. Runs are counted A to B.`;
     } else {
       hint.classList.add("is-hidden");
     }
+  }
+
+  /** Briefly confirm what the gates just placed are measuring. */
+  function showGateResult(){
+    const hint = document.getElementById("gateHint");
+    const n = gateRuns().length;
+    hint.classList.remove("is-hidden");
+    hint.innerHTML = n
+      ? `Both gates set. <b>${n}</b> run${n === 1 ? "" : "s"} from A to B &mdash; see the Gates category.`
+      : `Both gates set, but the track never runs from A to B. Try moving them.`;
+    clearTimeout(gateHintTimer);
+    gateHintTimer = setTimeout(() => hint.classList.add("is-hidden"), 4000);
   }
 
   /** Handle a map click while placing. Returns true if it was consumed. */
@@ -2766,8 +2673,10 @@
       setGateMode(false);
       renderBests();       // the Gates category can appear now
       renderWaveList();
+      showGateResult();
+    } else {
+      updateGateUI();
     }
-    updateGateUI();
     return true;
   }
 
@@ -2778,7 +2687,6 @@
     if (selectedCategory === "gates") selectedCategory = "peak";
     renderBests();
     renderWaveList();
-    updateGateUI();
   }
 
   // ============================================================
@@ -3060,7 +2968,13 @@
   function scheduleTimeline(){
     if (tlRafPending) return;
     tlRafPending = true;
-    requestAnimationFrame(() => { tlRafPending = false; drawTimeline(); });
+    requestAnimationFrame(() => {
+      tlRafPending = false;
+      // Caught here rather than by callers: the drawing happens now, a frame
+      // after they asked for it, so a try/catch around the request would
+      // never see the error.
+      try { drawTimeline(); } catch (e){ console.error("Timeline rendering failed:", e); }
+    });
   }
 
   /** Draw the whole timeline. Full repaint each time - cheap enough that
@@ -3309,6 +3223,7 @@
     let bestIdx = -1, bestD2 = Infinity;
     for (const { from, to } of spans){
       for (let i = from; i <= to; i++){
+        if (!ranges.length && !isDrawnPoint(i)) continue;
         const dLat = points[i].lat - latlng.lat;
         const dLon = (points[i].lon - latlng.lng) * cosLat;
         const d2 = dLat*dLat + dLon*dLon;
@@ -3450,37 +3365,48 @@
     renderBests();
     renderWaveList();
     try { drawTrack(); } catch (e){ console.error("Map rendering failed:", e); }
-    try {
-      if (hasTime) scheduleTimeline();
-    } catch (e){ console.error("Timeline rendering failed:", e); }
+    if (hasTime) scheduleTimeline();
   }
 
   // ============================================================
   // LOAD FLOW
   // ============================================================
 
-  /** Add a parsed track to the session list and switch to it.
+  /** Add one session to the list, without displaying it.
    *
    *  Each session keeps its own points and flags. The module-level globals
    *  always mirror the active one, so everything downstream carries on
    *  reading `points` and `waves`.
    *  @param {Array} rawPoints from any parser in TRACK_FORMATS
    *  @param {string} label shown under the title (usually the filename)
+   *  @returns {number} the new session's index
    *  @throws if there are too few points to work with
    */
   function addSession(rawPoints, label){
     if (rawPoints.length < 2) throw new Error("Not enough track points in this file.");
 
-    // computeDerived writes to the shared hasTime / deviceSpeedInUse flags,
-    // so capture them straight after it runs.
-    const pts = computeDerived(rawPoints);
+    const flags = computeDerived(rawPoints);
     sessions.push({
       name: label || `Session ${sessions.length + 1}`,
-      points: pts,
-      hasTime,
-      deviceSpeedInUse
+      points: rawPoints,
+      hasTime: flags.hasTime,
+      deviceSpeedInUse: flags.deviceSpeedInUse
     });
-    activateSession(sessions.length - 1, true);
+    return sessions.length - 1;
+  }
+
+  /** Add one file's points, split into its sessions.
+   *  @returns {Array<number>} the indices of the sessions added, oldest
+   *           first - so the last one is the newest
+   *  @throws if the file holds no usable session */
+  function addTrackFile(rawPoints, label){
+    const parts = splitSessions(rawPoints);
+    if (!parts.length) throw new Error("Not enough track points in this file.");
+    // The date goes first so it survives the name being cut short.
+    const dayLabel = (part) => part[0].time.toLocaleDateString(undefined,
+      { day: "numeric", month: "short", year: "numeric" });
+    return parts.map(part =>
+      addSession(part, parts.length > 1 ? `${dayLabel(part)} · ${label}` : label));
   }
 
   /** Make a session the active one and rebuild everything around it. */
@@ -3501,7 +3427,17 @@
     document.getElementById("tagline").textContent = S.name;
     renderSessionTabs();
 
-    if (!map) initMap();
+    if (!map){
+      // MapLibre may still be arriving from the CDN; come back once it has.
+      if (!window.maplibregl){
+        window.mapLibreReady.then(
+          () => { if (activeSession === index) activateSession(index, isNew); },
+          () => showError("The map library couldn't be loaded. Connect to the internet, " +
+                          "or run scripts/vendor-assets.sh so the app works offline."));
+        return;
+      }
+      initMap();
+    }
 
     const render = () => {
       try {
@@ -3547,6 +3483,7 @@
       const row = document.createElement("div");
       row.className = "session-row" + (i === activeSession ? " active" : "");
       row.innerHTML =
+        `<span class="sr-check">${i === activeSession ? ICON_CHECK : ""}</span>` +
         `<span class="sr-name"></span>` +
         (pins ? `<span class="sr-pins" title="${pins} pinned on the map">${pins}</span>` : "") +
         `<button class="sr-close" type="button" title="Close this track">&times;</button>`;
@@ -3566,7 +3503,7 @@
 
     const add = document.createElement("div");
     add.className = "session-row session-add";
-    add.textContent = "+ Add track";
+    add.innerHTML = `<span class="sr-check">+</span>Add track`;
     add.addEventListener("click", () => {
       setSessionMenu(false);
       openFilePicker();
@@ -3659,18 +3596,41 @@
     }
     document.getElementById("errorMsg").style.display = "none";
 
+    // Everything is added first and one session is shown at the end, so a
+    // batch renders once instead of once per file. That is the last file
+    // read - or, if it holds several days, its newest one.
     const failed = [];
-    for (const file of files){
+    let lastAdded = [];
+    for (const [i, file] of files.entries()){
       const label = file.name.replace(TRACK_EXT_RE, "");
+      setLoading(files.length > 1 ? `Loading ${i + 1} of ${files.length} · ${file.name}`
+                                  : `Loading ${file.name}`);
       try {
         const pts = await readTrack(file);
-        addSession(pts, label);
+        lastAdded = addTrackFile(pts, label);
       } catch (e){
         failed.push(`${file.name}: ${e.message}`);
       }
     }
+    setLoading(null);
+
+    if (lastAdded.length) activateSession(lastAdded[lastAdded.length - 1], true);
 
     if (failed.length) showError(failed.join("  |  "));
+  }
+
+  /** Show what is being read, or clear it with null. Over the map when a
+   *  session is already on screen, otherwise in the dropzone. */
+  function setLoading(msg){
+    const onMap = document.getElementById("dash").style.display === "flex";
+    document.body.classList.toggle("busy", !!msg);
+    document.getElementById("loadingPill").classList.toggle("is-hidden", !msg || !onMap);
+    document.getElementById("dropStatus").classList.toggle("is-hidden", !msg || onMap);
+    document.getElementById("chooseFileBtn").disabled = !!msg;
+    if (msg){
+      document.getElementById("loadingText").textContent = msg;
+      document.getElementById("dropStatusText").textContent = msg;
+    }
   }
 
   let noticeTimer = null;
@@ -3699,16 +3659,53 @@
 
   document.getElementById("noticeClose").addEventListener("click", hideNotice);
 
-  document.getElementById("chooseFileBtn").addEventListener("click", () => fileInput.click());
+  fileInput.accept = Object.keys(TRACK_FORMATS).map(ext => "." + ext)
+    .concat(["application/gpx+xml", "text/xml", "application/xml"]).join(",");
   fileInput.addEventListener("change", (e) => { if (e.target.files.length) handleFiles(e.target.files); });
+  // The whole dropzone is a target, not just its button. The hidden file
+  // input lives inside it, so its own click bubbles up here - ignore that.
+  dropzone.addEventListener("click", (e) => {
+    if (e.target === fileInput) return;
+    if (!document.getElementById("chooseFileBtn").disabled) openFilePicker();
+  });
 
-  ["dragenter","dragover"].forEach(evt => dropzone.addEventListener(evt, (e) => {
-    e.preventDefault(); dropzone.classList.add("drag");
-  }));
-  ["dragleave","drop"].forEach(evt => dropzone.addEventListener(evt, (e) => {
-    e.preventDefault(); dropzone.classList.remove("drag");
-  }));
-  dropzone.addEventListener("drop", (e) => {
+  const formatNames = Object.keys(TRACK_FORMATS).map(ext => ext.toUpperCase());
+  document.getElementById("dzFormats").innerHTML =
+    formatNames.map(name => `<span>${name}</span>`).join("");
+  document.getElementById("dropOverlayFormats").textContent = formatNames.join(" · ");
+
+  // ---------------- Drop files anywhere ----------------
+  // The whole window takes dropped files, with or without tracks open. The
+  // overlay shows while files are over the window; dragenter/dragleave fire
+  // for every element crossed, so a counter tracks when the drag has really
+  // left. The desktop app needs "dragDropEnabled": false in tauri.conf.json,
+  // or Windows hands drops to Tauri instead of the page.
+  const dropOverlay = document.getElementById("dropOverlay");
+  let dragDepth = 0;
+  const carriesFiles = (e) =>
+    Array.from((e.dataTransfer && e.dataTransfer.types) || []).includes("Files");
+
+  window.addEventListener("dragenter", (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    dragDepth++;
+    dropOverlay.classList.remove("is-hidden");
+  });
+  window.addEventListener("dragover", (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  });
+  window.addEventListener("dragleave", (e) => {
+    if (!carriesFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) dropOverlay.classList.add("is-hidden");
+  });
+  window.addEventListener("drop", (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    dropOverlay.classList.add("is-hidden");
     if (e.dataTransfer.files.length) handleFiles(e.dataTransfer.files);
   });
 
@@ -3829,7 +3826,8 @@
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
         data = bytes.buffer;
       }
-      addSession(format.parse(data), label);
+      const added = addTrackFile(format.parse(data), label);
+      activateSession(added[added.length - 1], true);    // its newest day
     } catch (e){
       showError(e.message);
     }
@@ -3865,6 +3863,7 @@
         unit,
         interpolate,
         basemap: basemapMode,
+        movingOnly,
         // Only once picked by hand; until then the app follows the system.
         theme: themeChosen ? currentTheme : undefined
       }));
@@ -3890,6 +3889,7 @@
   if (savedSettings.basemap === "light" || savedSettings.basemap === "dark"){
     basemapMode = savedSettings.basemap;
   }
+  if (typeof savedSettings.movingOnly === "boolean") movingOnly = savedSettings.movingOnly;
 
   // Follow the system theme live until one is chosen in the app. The query
   // is kept in a variable: an unreferenced MediaQueryList can be garbage

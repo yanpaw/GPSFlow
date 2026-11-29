@@ -145,9 +145,12 @@ windlog-tauri/
 ├── dist/
 │   ├── index.html          the viewer (identical to the browser version
 │   │                       plus a small Tauri bridge at the bottom)
+│   ├── parsers.js          the track file readers, loaded by index.html
 │   └── vendor/             populated by scripts/vendor-assets.sh
 ├── scripts/
 │   └── vendor-assets.sh
+├── tests/
+│   └── parsers.test.js     run with: node --test tests/
 └── src-tauri/
     ├── Cargo.toml
     ├── build.rs
@@ -161,3 +164,16 @@ windlog-tauri/
 
 `dist/index.html` still opens directly in a browser — the Tauri bridge is
 inert when `window.__TAURI__` is absent.
+
+## Tests
+
+The file readers have tests that need nothing but Node 18 or newer:
+
+```bash
+node --test tests/
+```
+
+They build small files in each format byte by byte, so they always run.
+To also check real recordings, put them in `tests/samples/` (ignored by
+git) or point `GPSFLOW_SAMPLES` at a folder; the expected values are in
+the `SAMPLES` list at the bottom of the test file.

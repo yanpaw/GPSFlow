@@ -52,8 +52,8 @@ Installers are on the [Releases page](../../releases).
 
 Once installed, all of these file types open in it when double-clicked.
 
-If you'd rather not install anything, `dist/index.html` is the whole app in
-one file. Open it in a browser and everything works except the file
+If you'd rather not install anything, the `dist` folder is the whole app.
+Open `dist/index.html` in a browser and everything works except the file
 association.
 
 ## Keyboard
